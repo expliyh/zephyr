@@ -79,6 +79,11 @@ Libraries / Subsystems
   * The ``bt_mcp_media_control_server_`` API controls the local media player and
     replaces the removed ``media_proxy_`` API, see the :ref:`migration guide
     <migration_4.6>`.
+  * The HFP AG can leave the call list to the application
+    (:kconfig:option:`CONFIG_BT_HFP_AG_NATIVE_CALL_CONTROL`). Call related AT
+    commands are passed to :c:struct:`bt_hfp_ag_native_call_control_cb` and the
+    application reports the call state through the
+    ``bt_hfp_ag_native_call_control_`` API.
 
 * Display
 
