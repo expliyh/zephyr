@@ -25,6 +25,7 @@
 
 #include "pcm.h"
 #include "codec.h"
+#include "native/native_cc.h"
 
 static struct bt_conn *default_conn;
 static struct bt_hfp_ag *hfp_ag;
@@ -60,6 +61,10 @@ static void ag_connected(struct bt_conn *conn, struct bt_hfp_ag *ag)
 static void ag_disconnected(struct bt_hfp_ag *ag)
 {
 	printk("HFP AG disconnected!\n");
+
+	if (IS_ENABLED(CONFIG_BT_HFP_AG_NATIVE_CALL_CONTROL)) {
+		native_cc_reset();
+	}
 }
 
 static void pcm_rx_cb(const uint8_t *data, uint32_t len)
@@ -400,6 +405,11 @@ static void discover_work_handler(struct k_work *work)
 
 static void call_connect_work_handler(struct k_work *work)
 {
+	if (IS_ENABLED(CONFIG_BT_HFP_AG_NATIVE_CALL_CONTROL)) {
+		native_cc_start_call(hfp_ag);
+		return;
+	}
+
 #if CONFIG_BT_HFP_AG_CALL_OUTGOING
 	int err;
 
@@ -483,6 +493,10 @@ static void bt_ready(int err)
 	bt_br_discovery_cb_register(&discovery_cb);
 
 	bt_hfp_ag_register(&ag_cb);
+
+	if (IS_ENABLED(CONFIG_BT_HFP_AG_NATIVE_CALL_CONTROL)) {
+		native_cc_init();
+	}
 
 	k_work_init(&discover_work, discover_work_handler);
 
