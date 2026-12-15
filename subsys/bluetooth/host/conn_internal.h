@@ -103,6 +103,7 @@ enum {
 	BT_CONN_CTE_TX_PARAMS_SET,            /* CTE transmission parameters are set */
 	BT_CONN_CTE_REQ_ENABLED,              /* CTE request procedure is enabled */
 	BT_CONN_CTE_RSP_ENABLED,              /* CTE response procedure is enabled */
+	BT_CONN_SCO_DISCONNECT_PENDING,       /* SCO to be disconnected once connected */
 
 	/* Total number of flags - must be at the end of the enum */
 	BT_CONN_NUM_FLAGS,

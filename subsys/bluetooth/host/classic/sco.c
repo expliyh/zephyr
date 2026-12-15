@@ -29,7 +29,7 @@
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(bt_sco);
 
-struct bt_sco_server *sco_server;
+static struct bt_sco_server *sco_server;
 
 #define SCO_CHAN(_sco) ((_sco)->sco.chan);
 
@@ -149,6 +149,7 @@ static void notify_accept_sco_req_cmd(struct bt_hci_cp_accept_sync_conn_req *cp)
 void bt_sco_connected(struct bt_conn *sco)
 {
 	struct bt_sco_chan *chan;
+	int err;
 
 	if (sco == NULL || sco->type != BT_CONN_TYPE_SCO) {
 		LOG_ERR("Invalid parameters: sco %p sco->type %u", sco, sco ? sco->type : 0);
@@ -163,6 +164,16 @@ void bt_sco_connected(struct bt_conn *sco)
 	if (chan == NULL) {
 		LOG_ERR("Could not lookup chan from connected SCO");
 		return;
+	}
+
+	if (atomic_test_and_clear_bit(sco->flags, BT_CONN_SCO_DISCONNECT_PENDING)) {
+		err = bt_conn_disconnect(sco, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+		if (err == 0) {
+			bt_sco_chan_set_state(chan, BT_SCO_STATE_DISCONNECTING);
+			return;
+		}
+
+		LOG_ERR("Failed to disconnect SCO %p (err %d)", sco, err);
 	}
 
 	bt_sco_chan_set_state(chan, BT_SCO_STATE_CONNECTED);
@@ -188,7 +199,8 @@ void bt_sco_disconnected(struct bt_conn *sco)
 
 	chan = SCO_CHAN(sco);
 	if (chan == NULL) {
-		LOG_ERR("Could not lookup chan from connected SCO");
+		/* bt_sco_chan_connect() detaches the channel when it fails */
+		LOG_DBG("No chan for disconnected SCO");
 		return;
 	}
 
@@ -201,13 +213,13 @@ void bt_sco_disconnected(struct bt_conn *sco)
 	chan->sco = NULL;
 }
 
-static uint8_t sco_server_check_security(struct bt_conn *conn)
+static uint8_t sco_server_check_security(const struct bt_sco_server *server, struct bt_conn *conn)
 {
 	if (IS_ENABLED(CONFIG_BT_CONN_DISABLE_SECURITY)) {
 		return BT_HCI_ERR_SUCCESS;
 	}
 
-	if (conn->sec_level >= sco_server->sec_level) {
+	if (conn->sec_level >= server->sec_level) {
 		return BT_HCI_ERR_SUCCESS;
 	}
 
@@ -287,7 +299,8 @@ static void bt_sco_chan_add(struct bt_conn *sco, struct bt_sco_chan *chan)
 	LOG_DBG("sco %p chan %p", sco, chan);
 }
 
-static int sco_accept(struct bt_conn *acl, struct bt_conn *sco)
+static int sco_accept(const struct bt_sco_server *server, struct bt_conn *acl, struct bt_conn *sco,
+		      struct bt_sco_chan_param *param)
 {
 	struct bt_sco_accept_info accept_info;
 	struct bt_sco_chan *chan = NULL;
@@ -304,7 +317,7 @@ static int sco_accept(struct bt_conn *acl, struct bt_conn *sco)
 	memcpy(accept_info.dev_class, sco->sco.dev_class, sizeof(accept_info.dev_class));
 	accept_info.link_type = sco->sco.link_type;
 
-	err = sco_server->accept(&accept_info, &chan);
+	err = server->accept(&accept_info, &chan, param);
 	if (err < 0) {
 		LOG_ERR("Server failed to accept: %d", err);
 		return err;
@@ -326,23 +339,31 @@ static int sco_accept(struct bt_conn *acl, struct bt_conn *sco)
 	return 0;
 }
 
-static int accept_sco_conn(const bt_addr_t *bdaddr, struct bt_conn *sco_conn)
+static int accept_sco_conn(const struct bt_sco_server *server, const bt_addr_t *bdaddr,
+			   struct bt_conn *sco_conn)
 {
+	struct bt_sco_chan_param param = {
+		.pkt_type = sco_conn->sco.pkt_type,
+		.tx_bandwidth = 0x00001f40,
+		.rx_bandwidth = 0x00001f40,
+		.max_latency = BT_HCI_SCO_MAX_LATENCY_DEFAULT,
+		.retrans_effort = BT_HCI_SCO_RETRANS_EFFORT_DEFAULT,
+	};
 	struct bt_hci_cp_accept_sync_conn_req cp;
 	struct net_buf *buf;
 	int err;
 
-	err = sco_accept(sco_conn->sco.acl, sco_conn);
+	err = sco_accept(server, sco_conn->sco.acl, sco_conn, &param);
 	if (err) {
 		return err;
 	}
 
 	bt_addr_copy(&cp.bdaddr, bdaddr);
-	cp.pkt_type = sys_cpu_to_le16(sco_conn->sco.pkt_type);
-	cp.tx_bandwidth = sys_cpu_to_le32(0x00001f40);
-	cp.rx_bandwidth = sys_cpu_to_le32(0x00001f40);
-	cp.max_latency = sys_cpu_to_le16(BT_HCI_SCO_MAX_LATENCY_DEFAULT);
-	cp.retrans_effort = BT_HCI_SCO_RETRANS_EFFORT_DEFAULT;
+	cp.pkt_type = sys_cpu_to_le16(param.pkt_type);
+	cp.tx_bandwidth = sys_cpu_to_le32(param.tx_bandwidth);
+	cp.rx_bandwidth = sys_cpu_to_le32(param.rx_bandwidth);
+	cp.max_latency = sys_cpu_to_le16(param.max_latency);
+	cp.retrans_effort = param.retrans_effort;
 	cp.content_format = sys_cpu_to_le16(sco_conn->sco.chan->voice_setting);
 
 	/* Callbacks may need command buffers for controller configuration. */
@@ -365,10 +386,12 @@ static int accept_sco_conn(const bt_addr_t *bdaddr, struct bt_conn *sco_conn)
 
 uint8_t bt_esco_conn_req(struct bt_hci_evt_conn_request *evt)
 {
+	/* Read once, as it can be unregistered meanwhile */
+	const struct bt_sco_server *server = sco_server;
 	struct bt_conn *sco_conn;
 	uint8_t sec_err;
 
-	if (sco_server == NULL) {
+	if (server == NULL) {
 		LOG_ERR("No SCO server registered");
 		return BT_HCI_ERR_UNSPECIFIED;
 	}
@@ -378,7 +401,7 @@ uint8_t bt_esco_conn_req(struct bt_hci_evt_conn_request *evt)
 		return BT_HCI_ERR_INSUFFICIENT_RESOURCES;
 	}
 
-	sec_err = sco_server_check_security(sco_conn->sco.acl);
+	sec_err = sco_server_check_security(server, sco_conn->sco.acl);
 	if (BT_HCI_ERR_SUCCESS != sec_err) {
 		LOG_DBG("Insufficient security %u", sec_err);
 		bt_sco_cleanup(bt_conn_take(&sco_conn));
@@ -388,7 +411,7 @@ uint8_t bt_esco_conn_req(struct bt_hci_evt_conn_request *evt)
 	memcpy(sco_conn->sco.dev_class, evt->dev_class, sizeof(sco_conn->sco.dev_class));
 	sco_conn->sco.link_type = evt->link_type;
 
-	if (accept_sco_conn(&evt->bdaddr, sco_conn)) {
+	if (accept_sco_conn(server, &evt->bdaddr, sco_conn)) {
 		struct bt_sco_chan *chan = sco_conn->sco.chan;
 
 		LOG_ERR("Error accepting connection from %s", bt_addr_str(&evt->bdaddr));
@@ -437,7 +460,8 @@ static struct bt_conn *sco_acl_lookup(struct bt_conn *sco_conn, const bt_addr_t 
 	return acl;
 }
 
-static int sco_setup_sync_conn(struct bt_conn *sco_conn, const bt_addr_t *peer)
+static int sco_setup_sync_conn(struct bt_conn *sco_conn, const bt_addr_t *peer,
+			       const struct bt_sco_chan_param *param)
 {
 	struct bt_hci_cp_setup_sync_conn cp;
 	struct net_buf *buf;
@@ -452,11 +476,19 @@ static int sco_setup_sync_conn(struct bt_conn *sco_conn, const bt_addr_t *peer)
 	LOG_DBG("handle : %x", acl->handle);
 
 	cp.handle = sys_cpu_to_le16(acl->handle);
-	cp.pkt_type = sys_cpu_to_le16(sco_conn->sco.pkt_type);
-	cp.tx_bandwidth = sys_cpu_to_le32(0x00001f40);
-	cp.rx_bandwidth = sys_cpu_to_le32(0x00001f40);
-	cp.max_latency = sys_cpu_to_le16(BT_HCI_SCO_MAX_LATENCY_DEFAULT);
-	cp.retrans_effort = BT_HCI_SCO_RETRANS_EFFORT_DEFAULT;
+	if (param != NULL) {
+		cp.pkt_type = sys_cpu_to_le16(param->pkt_type);
+		cp.tx_bandwidth = sys_cpu_to_le32(param->tx_bandwidth);
+		cp.rx_bandwidth = sys_cpu_to_le32(param->rx_bandwidth);
+		cp.max_latency = sys_cpu_to_le16(param->max_latency);
+		cp.retrans_effort = param->retrans_effort;
+	} else {
+		cp.pkt_type = sys_cpu_to_le16(sco_conn->sco.pkt_type);
+		cp.tx_bandwidth = sys_cpu_to_le32(0x00001f40);
+		cp.rx_bandwidth = sys_cpu_to_le32(0x00001f40);
+		cp.max_latency = sys_cpu_to_le16(BT_HCI_SCO_MAX_LATENCY_DEFAULT);
+		cp.retrans_effort = BT_HCI_SCO_RETRANS_EFFORT_DEFAULT;
+	}
 	cp.content_format = sys_cpu_to_le16(sco_conn->sco.chan->voice_setting);
 
 	/* Callbacks may need command buffers for controller configuration. */
@@ -488,21 +520,44 @@ static int sco_setup_sync_conn(struct bt_conn *sco_conn, const bt_addr_t *peer)
 	return 0;
 }
 
-struct bt_conn *bt_conn_create_sco(const bt_addr_t *peer, struct bt_sco_chan *chan)
+int bt_sco_chan_connect(struct bt_conn *acl, struct bt_sco_chan *chan,
+			const struct bt_sco_chan_param *param)
 {
+	/* Another call for the peer or the channel either finds the object or is
+	 * found by the checks. A mutex, as the lookup and the state change can
+	 * block: both log.
+	 */
+	static K_MUTEX_DEFINE(connect_lock);
 	struct bt_conn *sco_conn;
 	int link_type;
+	int err;
 
-	sco_conn = bt_conn_lookup_addr_sco(peer);
-	if (sco_conn) {
-		switch (sco_conn->state) {
-		case BT_CONN_INITIATING:
-		case BT_CONN_CONNECTED:
-			return sco_conn;
-		default:
-			bt_conn_unref(sco_conn);
-			return NULL;
-		}
+	if ((acl == NULL) || (chan == NULL) || (chan->ops == NULL)) {
+		LOG_DBG("Invalid parameters: acl %p chan %p", acl, chan);
+		return -EINVAL;
+	}
+
+	if (acl->type != BT_CONN_TYPE_BR) {
+		LOG_DBG("Invalid connection type %u", acl->type);
+		return -EINVAL;
+	}
+
+	if (acl->state != BT_CONN_CONNECTED) {
+		return -ENOTCONN;
+	}
+
+	(void)k_mutex_lock(&connect_lock, K_FOREVER);
+
+	if (chan->sco != NULL) {
+		(void)k_mutex_unlock(&connect_lock);
+		return -EALREADY;
+	}
+
+	sco_conn = bt_conn_lookup_addr_sco(&acl->br.dst);
+	if (sco_conn != NULL) {
+		(void)k_mutex_unlock(&connect_lock);
+		bt_conn_unref(sco_conn);
+		return -EBUSY;
 	}
 
 	if (BT_FEAT_LMP_ESCO_CAPABLE(bt_dev.features)) {
@@ -511,9 +566,10 @@ struct bt_conn *bt_conn_create_sco(const bt_addr_t *peer, struct bt_sco_chan *ch
 		link_type = BT_HCI_SCO;
 	}
 
-	sco_conn = bt_conn_add_sco(peer, link_type);
-	if (!sco_conn) {
-		return NULL;
+	sco_conn = bt_conn_add_sco(&acl->br.dst, link_type);
+	if (sco_conn == NULL) {
+		(void)k_mutex_unlock(&connect_lock);
+		return -ENOMEM;
 	}
 
 	sco_conn->sco.link_type = link_type;
@@ -524,21 +580,90 @@ struct bt_conn *bt_conn_create_sco(const bt_addr_t *peer, struct bt_sco_chan *ch
 	 */
 	bt_sco_chan_set_state(chan, BT_SCO_STATE_CONNECTING);
 	bt_conn_set_state(sco_conn, BT_CONN_INITIATING);
+	(void)k_mutex_unlock(&connect_lock);
 
-	if (sco_setup_sync_conn(sco_conn, peer) < 0 && sco_conn->state != BT_CONN_DISCONNECTED) {
-		sco_conn->err = BT_HCI_ERR_UNSPECIFIED;
-		bt_conn_set_state(sco_conn, BT_CONN_DISCONNECTED);
-		bt_sco_chan_set_state(chan, BT_SCO_STATE_DISCONNECTED);
-	}
+	err = sco_setup_sync_conn(sco_conn, &acl->br.dst, param);
 
-	/* Also when it went down with its ACL connection meanwhile, which
-	 * clears chan->sco.
-	 */
+	/* Taken down with its ACL connection meanwhile, the disconnected callback has run. */
 	if (sco_conn->state == BT_CONN_DISCONNECTED) {
 		bt_sco_cleanup(bt_conn_take(&sco_conn));
+		return 0;
 	}
 
-	return sco_conn;
+	if (err < 0) {
+		/* Detached first: an error is returned without a callback. */
+		sco_conn->sco.chan = NULL;
+		chan->sco = NULL;
+		bt_sco_chan_set_state(chan, BT_SCO_STATE_DISCONNECTED);
+		sco_conn->err = BT_HCI_ERR_UNSPECIFIED;
+		bt_conn_set_state(sco_conn, BT_CONN_DISCONNECTED);
+		bt_sco_cleanup(bt_conn_take(&sco_conn));
+		return err;
+	}
+
+	/* The connection state holds its own reference. */
+	bt_conn_unref(sco_conn);
+
+	return 0;
+}
+
+struct bt_conn *bt_conn_create_sco(const bt_addr_t *peer, struct bt_sco_chan *chan)
+{
+	struct bt_conn *sco_conn;
+	struct bt_conn *acl;
+	int err;
+
+	sco_conn = bt_conn_lookup_addr_sco(peer);
+	if (sco_conn != NULL) {
+		switch (sco_conn->state) {
+		case BT_CONN_INITIATING:
+		case BT_CONN_CONNECTED:
+			return sco_conn;
+		default:
+			bt_conn_unref(sco_conn);
+			return NULL;
+		}
+	}
+
+	acl = bt_conn_lookup_addr_br(peer);
+	if (acl == NULL) {
+		return NULL;
+	}
+
+	err = bt_sco_chan_connect(acl, chan, NULL);
+	bt_conn_unref(acl);
+	if ((err != 0) || (chan->sco == NULL)) {
+		return NULL;
+	}
+
+	return bt_conn_ref(chan->sco);
+}
+
+int bt_sco_chan_disconnect(struct bt_sco_chan *chan)
+{
+	struct bt_conn *sco;
+
+	if (chan == NULL) {
+		return -EINVAL;
+	}
+
+	sco = chan->sco;
+	if (sco == NULL) {
+		return -ENOTCONN;
+	}
+
+	/* HCI cannot cancel a link being set up: bt_sco_connected() takes it down. Whichever side
+	 * clears the flag disconnects.
+	 */
+	if (sco->state == BT_CONN_INITIATING) {
+		atomic_set_bit(sco->flags, BT_CONN_SCO_DISCONNECT_PENDING);
+		if ((sco->state == BT_CONN_INITIATING) ||
+		    !atomic_test_and_clear_bit(sco->flags, BT_CONN_SCO_DISCONNECT_PENDING)) {
+			return 0;
+		}
+	}
+
+	return bt_conn_disconnect(sco, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
 }
 
 int bt_sco_conn_cb_register(struct bt_sco_conn_cb *cb)
