@@ -607,38 +607,6 @@ int bt_sco_chan_connect(struct bt_conn *acl, struct bt_sco_chan *chan,
 	return 0;
 }
 
-struct bt_conn *bt_conn_create_sco(const bt_addr_t *peer, struct bt_sco_chan *chan)
-{
-	struct bt_conn *sco_conn;
-	struct bt_conn *acl;
-	int err;
-
-	sco_conn = bt_conn_lookup_addr_sco(peer);
-	if (sco_conn != NULL) {
-		switch (sco_conn->state) {
-		case BT_CONN_INITIATING:
-		case BT_CONN_CONNECTED:
-			return sco_conn;
-		default:
-			bt_conn_unref(sco_conn);
-			return NULL;
-		}
-	}
-
-	acl = bt_conn_lookup_addr_br(peer);
-	if (acl == NULL) {
-		return NULL;
-	}
-
-	err = bt_sco_chan_connect(acl, chan, NULL);
-	bt_conn_unref(acl);
-	if ((err != 0) || (chan->sco == NULL)) {
-		return NULL;
-	}
-
-	return bt_conn_ref(chan->sco);
-}
-
 int bt_sco_chan_disconnect(struct bt_sco_chan *chan)
 {
 	struct bt_conn *sco;

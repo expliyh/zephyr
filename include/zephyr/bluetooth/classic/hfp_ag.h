@@ -137,24 +137,72 @@ struct bt_hfp_ag_cb {
 	 *  @param ag HFP AG object.
 	 */
 	void (*disconnected)(struct bt_hfp_ag *ag);
-	/** HF SCO/eSCO connected Callback
+	/** SCO/eSCO request Callback
 	 *
-	 *  If this callback is provided it will be called whenever the
-	 *  SCO/eSCO connection completes.
+	 *  Called when the AG needs an audio connection to the HF. The
+	 *  application sets up an SCO link on the ACL connection of @p ag
+	 *  (bt_hfp_ag_get_conn()) with bt_sco_chan_connect(), using the
+	 *  voice setting from bt_hfp_ag_voice_setting_get(). It starts the
+	 *  link setup before it returns 0, because the AG reports the in-band
+	 *  ring tone right after the callback returns. The AG does not track
+	 *  the link; the application gets its state through the operations
+	 *  of its @ref bt_sco_chan.
+	 *
+	 *  The AG calls this callback whenever its call state needs audio,
+	 *  also when a link is already up, for example when an incoming
+	 *  call starts the in-band ring tone. If the application already has
+	 *  a link on the ACL connection of @p ag, it returns 0 and keeps the
+	 *  link, whatever @p codec_id is.
+	 *
+	 *  If this callback is NULL, audio connections fail with -ENOTSUP.
 	 *
 	 *  @param ag HFP AG object.
-	 *  @param sco_conn SCO/eSCO Connection object.
-	 */
-	void (*sco_connected)(struct bt_hfp_ag *ag, struct bt_conn *sco_conn);
-	/** HF SCO/eSCO disconnected Callback
+	 *  @param codec_id Negotiated codec (BT_HFP_AG_CODEC_*).
 	 *
-	 *  If this callback is provided it will be called whenever the
-	 *  SCO/eSCO connection gets disconnected.
-	 *
-	 *  @param conn SCO/eSCO Connection object.
-	 *  @param reason BT_HCI_ERR_* reason for the disconnection.
+	 *  @return 0 if the application sets up the link or already has
+	 *          one, negative error otherwise; the audio connection then
+	 *          fails with that error.
 	 */
-	void (*sco_disconnected)(struct bt_conn *sco_conn, uint8_t reason);
+	int (*sco_request)(struct bt_hfp_ag *ag, uint8_t codec_id);
+	/** SCO/eSCO release Callback
+	 *
+	 *  Called when the AG no longer needs an audio connection: all calls
+	 *  ended without an audio connection requested with
+	 *  bt_hfp_ag_audio_connect() or by the HF, or the SLC is being
+	 *  disconnected. In the latter case it is called before the
+	 *  `disconnected` callback. The AG does not track the link, so it
+	 *  calls this callback whether or not a link exists. The application
+	 *  disconnects its link on the ACL connection of @p ag with
+	 *  bt_sco_chan_disconnect(), or ignores the call if it has no link.
+	 *
+	 *  @param ag HFP AG object.
+	 */
+	void (*sco_release)(struct bt_hfp_ag *ag);
+	/** Audio connection query Callback
+	 *
+	 *  Called when the AG must know whether an audio connection exists.
+	 *  The callback is called synchronously and must not block.
+	 *
+	 *  - When the AG receives AT+BCC from the HF, it replies ERROR if
+	 *    this callback returns true.
+	 *  - bt_hfp_ag_audio_connect() returns -ECONNREFUSED if this
+	 *    callback returns true.
+	 *  - Before the AG calls `sco_request`, it calls this callback. If
+	 *    it returns true, the link keeps its current role: a link set
+	 *    up for bt_hfp_ag_audio_connect() or AT+BCC stays up when the
+	 *    calls end. Otherwise the link requested for a call is released
+	 *    with `sco_release` when all calls end.
+	 *
+	 *  If this callback is NULL, the AG handles these cases as if no
+	 *  audio connection exists.
+	 *
+	 *  @param ag HFP AG object.
+	 *
+	 *  @return true if the application has an SCO/eSCO link on the ACL
+	 *          connection of @p ag (connecting or connected), false
+	 *          otherwise.
+	 */
+	bool (*is_audio_connected)(struct bt_hfp_ag *ag);
 
 	/** Get indicator values callback
 	 *
@@ -760,12 +808,36 @@ int bt_hfp_ag_set_operator(struct bt_hfp_ag *ag, uint8_t mode, char *name);
  *  could be one of the bitmaps of `ids` notified by callback `codec`.
  *  Or, the `id` should be BT_HFP_AG_CODEC_CVSD.
  *
+ *  The AG does not track the audio connection. It returns
+ *  -ECONNREFUSED if the `is_audio_connected` callback reports an audio
+ *  connection. Without that callback, the application calls this
+ *  function only when it has no audio connection on the ACL connection
+ *  of @p ag.
+ *
  *  @param ag HFP AG object.
  *  @param id Codec Id.
  *
  *  @return 0 in case of success or negative value in case of error.
  */
 int bt_hfp_ag_audio_connect(struct bt_hfp_ag *ag, uint8_t id);
+
+/** @brief Get the voice setting of the audio connection
+ *
+ *  Get the HCI Voice_Setting for the codec selected for the audio
+ *  connection of @p ag. The application sets it in
+ *  @ref bt_sco_chan.voice_setting before bt_sco_chan_connect() or in the
+ *  accept callback of its SCO server. When no codec is selected (after
+ *  AT+BAC and before the next codec connection), it gets the voice
+ *  setting of CVSD.
+ *
+ *  @param ag HFP AG object.
+ *  @param voice_setting Pointer to receive the voice setting.
+ *
+ *  @retval 0 Success.
+ *  @retval -EINVAL @p ag or @p voice_setting is NULL, or the selected codec is not supported.
+ *  @retval -ENOTCONN @p ag has no ACL connection.
+ */
+int bt_hfp_ag_voice_setting_get(struct bt_hfp_ag *ag, uint16_t *voice_setting);
 
 /** @brief Set In-Band Ring Tone
  *

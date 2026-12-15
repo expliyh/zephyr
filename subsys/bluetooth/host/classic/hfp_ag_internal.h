@@ -296,12 +296,6 @@ struct bt_hfp_ag {
 	/* ongoing calls work */
 	struct k_work_delayable ongoing_call_work;
 
-	/* SCO Connection Object */
-	struct bt_sco_chan sco_chan;
-
-	/* SCO connect */
-	atomic_ptr_t sco_conn;
-
 	/* SDP discover params */
 	struct bt_sdp_discover_params sdp_param;
 

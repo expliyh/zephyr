@@ -21,6 +21,7 @@
 #include <zephyr/bluetooth/classic/rfcomm.h>
 #include <zephyr/bluetooth/classic/sdp.h>
 #include <zephyr/bluetooth/classic/hfp_ag.h>
+#include <zephyr/bluetooth/classic/sco.h>
 #include <zephyr/settings/settings.h>
 
 #include "pcm.h"
@@ -28,6 +29,7 @@
 
 static struct bt_conn *default_conn;
 static struct bt_hfp_ag *hfp_ag;
+static struct bt_conn *ag_acl;
 static struct bt_conn *active_sco_conn;
 static struct bt_hfp_ag_call *hfp_ag_call;
 
@@ -53,12 +55,15 @@ static void ag_connected(struct bt_conn *conn, struct bt_hfp_ag *ag)
 	if (!hfp_ag) {
 		hfp_ag = ag;
 	}
+
+	ag_acl = conn;
 	printk("HFP AG connected!\n");
 	k_work_schedule(&call_connect_work, K_MSEC(CONFIG_BT_HFP_AG_START_CALL_DELAY_TIME));
 }
 
 static void ag_disconnected(struct bt_hfp_ag *ag)
 {
+	ag_acl = NULL;
 	printk("HFP AG disconnected!\n");
 }
 
@@ -90,17 +95,17 @@ static void codec_rx_cb(const uint8_t *data, uint32_t len)
 	}
 }
 
-static void ag_sco_connected(struct bt_hfp_ag *ag, struct bt_conn *sco_conn)
+static void sco_chan_connected(struct bt_sco_chan *chan)
 {
 	struct bt_conn_info info;
 	int err;
 
 	printk("AG SCO connected\n");
-	active_sco_conn = bt_conn_ref(sco_conn);
+	active_sco_conn = bt_conn_ref(chan->sco);
 
-	err = bt_conn_get_info(sco_conn, &info);
+	err = bt_conn_get_info(chan->sco, &info);
 	if (err != 0) {
-		printk("Failed to get sco conn %p info\n", sco_conn);
+		printk("Failed to get sco conn %p info\n", chan->sco);
 		return;
 	}
 
@@ -131,11 +136,11 @@ static void ag_sco_connected(struct bt_hfp_ag *ag, struct bt_conn *sco_conn)
 	}
 }
 
-static void ag_sco_disconnected(struct bt_conn *sco_conn, uint8_t reason)
+static void sco_chan_disconnected(struct bt_sco_chan *chan, uint8_t reason)
 {
 	int err;
 
-	if (active_sco_conn != sco_conn) {
+	if (active_sco_conn != chan->sco) {
 		return;
 	}
 
@@ -152,6 +157,100 @@ static void ag_sco_disconnected(struct bt_conn *sco_conn, uint8_t reason)
 	}
 
 	printk("HFP AG SCO disconnected %u!\n", reason);
+}
+
+static const struct bt_sco_chan_ops sco_chan_ops = {
+	.connected = sco_chan_connected,
+	.disconnected = sco_chan_disconnected,
+};
+
+static struct bt_sco_chan sco_chan = {
+	.ops = &sco_chan_ops,
+};
+
+static int sco_accept(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan,
+		      struct bt_sco_chan_param *param)
+{
+	uint16_t voice_setting;
+	int err;
+
+	ARG_UNUSED(param);
+
+	if ((hfp_ag == NULL) || (info->acl != ag_acl)) {
+		return -ENOTCONN;
+	}
+
+	if (sco_chan.sco != NULL) {
+		return -EBUSY;
+	}
+
+	err = bt_hfp_ag_voice_setting_get(hfp_ag, &voice_setting);
+	if (err != 0) {
+		return err;
+	}
+
+	sco_chan.voice_setting = voice_setting;
+	*chan = &sco_chan;
+
+	return 0;
+}
+
+static struct bt_sco_server sco_server = {
+	.sec_level = BT_SECURITY_L0,
+	.accept = sco_accept,
+};
+
+static int ag_sco_request(struct bt_hfp_ag *ag, uint8_t codec_id)
+{
+	struct bt_conn *acl;
+	uint16_t voice_setting;
+	int err;
+
+	printk("AG SCO request (codec %u)\n", codec_id);
+
+	if (sco_chan.sco != NULL) {
+		/* The link is already up or being set up */
+		return 0;
+	}
+
+	err = bt_hfp_ag_voice_setting_get(ag, &voice_setting);
+	if (err != 0) {
+		return err;
+	}
+
+	sco_chan.voice_setting = voice_setting;
+
+	acl = bt_hfp_ag_get_conn(ag);
+	if (acl == NULL) {
+		return -ENOTCONN;
+	}
+
+	err = bt_sco_chan_connect(acl, &sco_chan, NULL);
+	bt_conn_unref(acl);
+	if (err != 0) {
+		printk("Failed to connect SCO: %d\n", err);
+	}
+
+	return err;
+}
+
+static void ag_sco_release(struct bt_hfp_ag *ag)
+{
+	int err;
+
+	if (sco_chan.sco == NULL) {
+		return;
+	}
+
+	err = bt_sco_chan_disconnect(&sco_chan);
+	if (err != 0) {
+		printk("Failed to disconnect SCO: %d\n", err);
+	}
+}
+
+static bool ag_is_audio_connected(struct bt_hfp_ag *ag)
+{
+	return sco_chan.sco != NULL;
 }
 
 static void ag_ringing(struct bt_hfp_ag_call *call, bool in_band)
@@ -207,8 +306,9 @@ static void ag_codec_negotiate(struct bt_hfp_ag *ag, int err)
 static struct bt_hfp_ag_cb ag_cb = {
 	.connected = ag_connected,
 	.disconnected = ag_disconnected,
-	.sco_connected = ag_sco_connected,
-	.sco_disconnected = ag_sco_disconnected,
+	.sco_request = ag_sco_request,
+	.sco_release = ag_sco_release,
+	.is_audio_connected = ag_is_audio_connected,
 	.outgoing = ag_outgoing,
 	.incoming = ag_incoming,
 	.ringing = ag_ringing,
@@ -483,6 +583,11 @@ static void bt_ready(int err)
 	bt_br_discovery_cb_register(&discovery_cb);
 
 	bt_hfp_ag_register(&ag_cb);
+
+	err = bt_sco_server_register(&sco_server);
+	if (err != 0) {
+		printk("SCO server registration failed (err %d)\n", err);
+	}
 
 	k_work_init(&discover_work, discover_work_handler);
 

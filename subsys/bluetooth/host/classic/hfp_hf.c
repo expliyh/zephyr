@@ -25,7 +25,6 @@
 #include "l2cap_br_internal.h"
 #include "rfcomm_internal.h"
 #include "at.h"
-#include "sco_internal.h"
 #include "hfp_hf_internal.h"
 
 #define LOG_LEVEL CONFIG_BT_HFP_HF_LOG_LEVEL
@@ -3461,35 +3460,7 @@ static int bcc_finish(struct at_client *hf_at, enum at_result result,
 }
 #endif /* CONFIG_BT_HFP_HF_CODEC_NEG */
 
-static void hfp_hf_sco_connected(struct bt_sco_chan *chan)
-{
-	struct bt_hfp_hf *hf = CONTAINER_OF(chan, struct bt_hfp_hf, chan);
-
-	if (atomic_ptr_cas(&hf->sco_conn, NULL, chan->sco)) {
-		bt_conn_ref(chan->sco);
-	}
-
-	if ((bt_hf != NULL) && (bt_hf->sco_connected != NULL)) {
-		bt_hf->sco_connected(hf, chan->sco);
-	}
-}
-
-static void hfp_hf_sco_disconnected(struct bt_sco_chan *chan, uint8_t reason)
-{
-	struct bt_hfp_hf *hf = CONTAINER_OF(chan, struct bt_hfp_hf, chan);
-	struct bt_conn *sco;
-
-	if ((bt_hf != NULL) && (bt_hf->sco_disconnected != NULL)) {
-		bt_hf->sco_disconnected(chan->sco, reason);
-	}
-
-	sco = atomic_ptr_set(&hf->sco_conn, NULL);
-	if (sco != NULL) {
-		bt_conn_unref(sco);
-	}
-}
-
-static int hfp_hf_set_voice_setting(struct bt_hfp_hf *hf)
+static int hfp_hf_get_voice_setting(struct bt_hfp_hf *hf, uint16_t *voice_setting)
 {
 	uint16_t air_coding_fmt;
 
@@ -3518,7 +3489,7 @@ static int hfp_hf_set_voice_setting(struct bt_hfp_hf *hf)
 		return -EINVAL;
 	}
 
-	hf->chan.voice_setting = BT_HCI_VOICE_SETTINGS(
+	*voice_setting = BT_HCI_VOICE_SETTINGS(
 		air_coding_fmt, BT_HCI_VOICE_SETTING_PCM_BIT_POS_DEFAULT,
 		BT_HCI_VOICE_SETTING_SAMPLE_SIZE_16_BITS,
 		BT_HCI_VOICE_SETTING_DATA_FMT_2_COMPLEMENT, BT_HCI_VOICE_SETTING_CODING_FMT_LINEAR);
@@ -3526,47 +3497,40 @@ static int hfp_hf_set_voice_setting(struct bt_hfp_hf *hf)
 	return 0;
 }
 
-static int hfp_hf_create_sco(struct bt_hfp_hf *hf)
+static int hfp_hf_sco_request(struct bt_hfp_hf *hf)
 {
-	static const struct bt_sco_chan_ops ops = {
-		.connected = hfp_hf_sco_connected,
-		.disconnected = hfp_hf_sco_disconnected,
-	};
-	struct bt_conn *sco;
+	uint16_t voice_setting;
 	int err;
-	bool updated;
 
-	LOG_DBG("Creating SCO connection");
+	LOG_DBG("Requesting SCO connection");
 
-	hf->chan.ops = &ops;
-
-	err = hfp_hf_set_voice_setting(hf);
+	err = hfp_hf_get_voice_setting(hf, &voice_setting);
 	if (err < 0) {
-		LOG_ERR("Failed to set voice setting");
+		LOG_ERR("Failed to get voice setting");
 		return err;
 	}
 
-	sco = bt_conn_create_sco(&hf->acl->br.dst, &hf->chan);
-	updated = atomic_ptr_cas(&hf->sco_conn, NULL, sco);
-	if (!updated) {
-		LOG_WRN("SCO is not NULL (%p), target (%p)", atomic_ptr_get(&hf->sco_conn), sco);
-		__ASSERT(atomic_ptr_get(&hf->sco_conn) == sco,
-				"Concurrent SCO connection creation detected");
-		/* The `hf->sco_conn` has been updated in callback `hfp_hf_sco_connected()`.
-		 * The reference count has been updated in callback `hfp_hf_sco_connected()`.
-		 * The reference count should be unreferred in this case.
-		 */
-		if (sco != NULL) {
-			bt_conn_unref(sco);
-		}
+	if ((bt_hf == NULL) || (bt_hf->sco_request == NULL)) {
+		LOG_ERR("No SCO request callback");
+		return -ENOTSUP;
 	}
 
-	if (sco == NULL) {
-		LOG_ERR("Failed to create SCO");
-		return -ENOMEM;
+	return bt_hf->sco_request(hf, hf->active_codec_id);
+}
+
+int bt_hfp_hf_voice_setting_get(struct bt_hfp_hf *hf, uint16_t *voice_setting)
+{
+	LOG_DBG("");
+
+	if ((hf == NULL) || (voice_setting == NULL)) {
+		return -EINVAL;
 	}
 
-	return 0;
+	if (hf->acl == NULL) {
+		return -ENOTCONN;
+	}
+
+	return hfp_hf_get_voice_setting(hf, voice_setting);
 }
 
 int bt_hfp_hf_audio_connect(struct bt_hfp_hf *hf)
@@ -3580,14 +3544,15 @@ int bt_hfp_hf_audio_connect(struct bt_hfp_hf *hf)
 		return -ENOTCONN;
 	}
 
-	if (atomic_ptr_get(&hf->sco_conn) != NULL) {
+	if ((bt_hf != NULL) && (bt_hf->is_audio_connected != NULL) &&
+	    bt_hf->is_audio_connected(hf)) {
 		LOG_ERR("Audio connection has been connected");
 		return -ECONNREFUSED;
 	}
 
 	if (!(BT_HFP_HF_FEAT_TEST(hf->ag_features, BT_HFP_AG_FEATURE_CODEC_NEG) &&
 	      BT_HFP_HF_FEAT_TEST(hf->hf_features, BT_HFP_HF_FEATURE_CODEC_NEG))) {
-		err = hfp_hf_create_sco(hf);
+		err = hfp_hf_sco_request(hf);
 		return err;
 	}
 
@@ -3732,7 +3697,8 @@ int bt_hfp_hf_turn_off_ecnr(struct bt_hfp_hf *hf)
 		return -ENOTSUP;
 	}
 
-	if (hf->chan.sco) {
+	if ((bt_hf != NULL) && (bt_hf->is_audio_connected != NULL) &&
+	    bt_hf->is_audio_connected(hf)) {
 		LOG_ERR("Audio connection has been connected");
 		return -EBUSY;
 	}
@@ -4236,7 +4202,8 @@ int bt_hfp_hf_ready_to_accept_audio(struct bt_hfp_hf *hf)
 		return -EINVAL;
 	}
 
-	if (!hf->chan.sco) {
+	if ((bt_hf != NULL) && (bt_hf->is_audio_connected != NULL) &&
+	    !bt_hf->is_audio_connected(hf)) {
 		LOG_ERR("SCO channel is not ready");
 		return -ENOTCONN;
 	}
@@ -4527,67 +4494,6 @@ static int hfp_hf_accept(struct bt_conn *conn, struct bt_rfcomm_server *server,
 	return 0;
 }
 
-static int bt_hfp_hf_sco_accept(const struct bt_sco_accept_info *info,
-		      struct bt_sco_chan **chan, struct bt_sco_chan_param *param)
-{
-	static const struct bt_sco_chan_ops ops = {
-		.connected = hfp_hf_sco_connected,
-		.disconnected = hfp_hf_sco_disconnected,
-	};
-	size_t index;
-	struct bt_hfp_hf *hf;
-	int err;
-
-	ARG_UNUSED(param);
-
-	LOG_DBG("conn %p", info->acl);
-
-	index = (size_t)bt_conn_index(info->acl);
-	__ASSERT(index < ARRAY_SIZE(bt_hfp_hf_pool), "Index is out of bounds");
-
-	hf = &bt_hfp_hf_pool[index];
-	if (hf->acl != info->acl) {
-		LOG_ERR("ACL %p of HF is unaligned with SCO's %p", hf->acl, info->acl);
-		return -EINVAL;
-	}
-
-	hf->chan.ops = &ops;
-
-	err = hfp_hf_set_voice_setting(hf);
-	if (err < 0) {
-		LOG_ERR("Fail to set voice setting");
-		return err;
-	}
-
-	*chan = &hf->chan;
-
-	return 0;
-}
-
-static void hf_sco_connected(struct bt_conn *conn, uint8_t err)
-{
-	ARG_UNUSED(conn);
-	ARG_UNUSED(err);
-}
-
-static void hf_sco_disconnected(struct bt_conn *conn, uint8_t reason)
-{
-	ARG_UNUSED(reason);
-
-	__ASSERT(conn != NULL, "Invalid SCO conn");
-
-	ARRAY_FOR_EACH(bt_hfp_hf_pool, i) {
-		if (atomic_ptr_cas(&bt_hfp_hf_pool[i].sco_conn, conn, NULL)) {
-			bt_conn_unref(conn);
-		}
-	}
-}
-
-static struct bt_sco_conn_cb hf_sco_conn_cb = {
-	.connected = hf_sco_connected,
-	.disconnected = hf_sco_disconnected
-};
-
 static void hfp_hf_init(void)
 {
 	static struct bt_rfcomm_server chan = {
@@ -4597,16 +4503,7 @@ static void hfp_hf_init(void)
 
 	bt_rfcomm_server_register(&chan);
 
-	static struct bt_sco_server sco_server = {
-		.sec_level = BT_SECURITY_L0,
-		.accept = bt_hfp_hf_sco_accept,
-	};
-
-	bt_sco_server_register(&sco_server);
-
 	bt_sdp_register_service(&hfp_rec);
-
-	bt_sco_conn_cb_register(&hf_sco_conn_cb);
 }
 
 int bt_hfp_hf_register(struct bt_hfp_hf_cb *cb)

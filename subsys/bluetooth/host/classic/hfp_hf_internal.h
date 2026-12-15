@@ -213,10 +213,6 @@ struct bt_hfp_hf {
 	/* AT command sending queue */
 	at_finish_cb_t backup_finish;
 	struct k_fifo tx_pending;
-	/* SCO Channel */
-	struct bt_sco_chan chan;
-	/* SCO connect */
-	atomic_ptr_t sco_conn;
 
 	/* SDP discover params */
 	struct bt_sdp_discover_params sdp_param;

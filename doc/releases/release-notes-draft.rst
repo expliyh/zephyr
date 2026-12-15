@@ -113,6 +113,9 @@ Libraries / Subsystems
   * GATT over BR/EDR (:kconfig:option:`CONFIG_BT_ATT_BR`): the GATT client and
     server work on BR/EDR connections, over an ATT bearer on the ATT PSM. See
     :ref:`bt_gatt_over_br`.
+  * BR/EDR SCO links have a public API (:ref:`bt_sco`), and the application sets them up and
+    accepts them for HFP. The HFP AG and HF roles can now run at the same time, also with one
+    peer; see the :ref:`migration guide <migration_4.6>`.
 
 * Display
 

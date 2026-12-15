@@ -17,20 +17,27 @@
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/classic/hfp_hf.h>
+#include <zephyr/bluetooth/classic/sco.h>
 #include <zephyr/settings/settings.h>
 
 #include "pcm.h"
 #include "codec.h"
 
 static struct bt_conn *active_sco_conn;
+static struct bt_conn *hf_acl;
+static struct bt_hfp_hf *hfp_hf;
 
 static void hf_connected(struct bt_conn *conn, struct bt_hfp_hf *hf)
 {
+	hf_acl = conn;
+	hfp_hf = hf;
 	printk("HFP HF Connected!\n");
 }
 
 static void hf_disconnected(struct bt_hfp_hf *hf)
 {
+	hf_acl = NULL;
+	hfp_hf = NULL;
 	printk("HFP HF Disconnected!\n");
 }
 
@@ -62,17 +69,17 @@ static void codec_rx_cb(const uint8_t *data, uint32_t len)
 	}
 }
 
-static void hf_sco_connected(struct bt_hfp_hf *hf, struct bt_conn *sco_conn)
+static void sco_chan_connected(struct bt_sco_chan *chan)
 {
 	struct bt_conn_info info;
 	int err;
 
 	printk("HF SCO connected\n");
-	active_sco_conn = bt_conn_ref(sco_conn);
+	active_sco_conn = bt_conn_ref(chan->sco);
 
-	err = bt_conn_get_info(sco_conn, &info);
+	err = bt_conn_get_info(chan->sco, &info);
 	if (err != 0) {
-		printk("Failed to get sco conn %p info\n", sco_conn);
+		printk("Failed to get sco conn %p info\n", chan->sco);
 		return;
 	}
 
@@ -103,11 +110,11 @@ static void hf_sco_connected(struct bt_hfp_hf *hf, struct bt_conn *sco_conn)
 	}
 }
 
-static void hf_sco_disconnected(struct bt_conn *sco_conn, uint8_t reason)
+static void sco_chan_disconnected(struct bt_sco_chan *chan, uint8_t reason)
 {
 	int err;
 
-	if (active_sco_conn != sco_conn) {
+	if (active_sco_conn != chan->sco) {
 		return;
 	}
 
@@ -124,6 +131,52 @@ static void hf_sco_disconnected(struct bt_conn *sco_conn, uint8_t reason)
 	}
 
 	printk("HF SCO disconnected\n");
+}
+
+static const struct bt_sco_chan_ops sco_chan_ops = {
+	.connected = sco_chan_connected,
+	.disconnected = sco_chan_disconnected,
+};
+
+static struct bt_sco_chan sco_chan = {
+	.ops = &sco_chan_ops,
+};
+
+static int sco_accept(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan,
+		      struct bt_sco_chan_param *param)
+{
+	uint16_t voice_setting;
+	int err;
+
+	ARG_UNUSED(param);
+
+	if ((hfp_hf == NULL) || (info->acl != hf_acl)) {
+		return -ENOTCONN;
+	}
+
+	if (sco_chan.sco != NULL) {
+		return -EBUSY;
+	}
+
+	err = bt_hfp_hf_voice_setting_get(hfp_hf, &voice_setting);
+	if (err != 0) {
+		return err;
+	}
+
+	sco_chan.voice_setting = voice_setting;
+	*chan = &sco_chan;
+
+	return 0;
+}
+
+static struct bt_sco_server sco_server = {
+	.sec_level = BT_SECURITY_L0,
+	.accept = sco_accept,
+};
+
+static bool hf_is_audio_connected(struct bt_hfp_hf *hf)
+{
+	return sco_chan.sco != NULL;
 }
 
 static void hf_service(struct bt_hfp_hf *hf, uint32_t value)
@@ -214,8 +267,7 @@ static void hf_codec_negotiate(struct bt_hfp_hf *hf, uint8_t id)
 static struct bt_hfp_hf_cb hf_cb = {
 	.connected = hf_connected,
 	.disconnected = hf_disconnected,
-	.sco_connected = hf_sco_connected,
-	.sco_disconnected = hf_sco_disconnected,
+	.is_audio_connected = hf_is_audio_connected,
 	.service = hf_service,
 	.outgoing = hf_outgoing,
 	.remote_ringing = hf_remote_ringing,
@@ -267,6 +319,12 @@ static void handsfree_enable(void)
 	err = bt_hfp_hf_register(&hf_cb);
 	if (err < 0) {
 		printk("HFP HF Registration failed (err %d)\n", err);
+		return;
+	}
+
+	err = bt_sco_server_register(&sco_server);
+	if (err < 0) {
+		printk("SCO server registration failed (err %d)\n", err);
 	}
 }
 
