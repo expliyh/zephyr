@@ -571,6 +571,16 @@ int bt_hfp_hf_connect(struct bt_conn *conn, struct bt_hfp_hf **hf, uint8_t chann
  */
 int bt_hfp_hf_disconnect(struct bt_hfp_hf *hf);
 
+/** @brief Get the ACL connection of the HFP HF session
+ *
+ *  @param hf HFP HF object.
+ *
+ *  @return ACL connection of @p hf, or NULL if @p hf is NULL or has no ACL
+ *          connection. The caller gets a new reference to the connection
+ *          object, which it releases with bt_conn_unref().
+ */
+struct bt_conn *bt_hfp_hf_get_conn(struct bt_hfp_hf *hf);
+
 /** @brief Handsfree HF enable/disable Calling Line Identification (CLI) Notification
  *
  *  Enable/disable Calling Line Identification (CLI) Notification.

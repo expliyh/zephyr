@@ -563,6 +563,16 @@ int bt_hfp_ag_connect(struct bt_conn *conn, struct bt_hfp_ag **ag, uint8_t chann
  */
 int bt_hfp_ag_disconnect(struct bt_hfp_ag *ag);
 
+/** @brief Get the ACL connection of the HFP AG session
+ *
+ *  @param ag HFP AG object.
+ *
+ *  @return ACL connection of @p ag, or NULL if @p ag is NULL or has no ACL
+ *          connection. The caller gets a new reference to the connection
+ *          object, which it releases with bt_conn_unref().
+ */
+struct bt_conn *bt_hfp_ag_get_conn(struct bt_hfp_ag *ag);
+
 /** @brief Notify HFP Unit of an incoming call
  *
  *  Notify HFP Unit of an incoming call.

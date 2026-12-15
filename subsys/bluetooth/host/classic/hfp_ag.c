@@ -4316,6 +4316,15 @@ int bt_hfp_ag_disconnect(struct bt_hfp_ag *ag)
 	return bt_rfcomm_dlc_disconnect(&ag->rfcomm_dlc);
 }
 
+struct bt_conn *bt_hfp_ag_get_conn(struct bt_hfp_ag *ag)
+{
+	if ((ag == NULL) || (ag->acl_conn == NULL)) {
+		return NULL;
+	}
+
+	return bt_conn_ref(ag->acl_conn);
+}
+
 static int hfp_ag_accept(struct bt_conn *conn, struct bt_rfcomm_server *server,
 			 struct bt_rfcomm_dlc **dlc)
 {
