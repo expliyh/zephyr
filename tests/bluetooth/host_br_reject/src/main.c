@@ -481,6 +481,29 @@ static int sco_accept_refused(const struct bt_sco_accept_info *info, struct bt_s
 	return -ENOMEM;
 }
 
+static int sco_accept_no_chan(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan)
+{
+	ARG_UNUSED(info);
+
+	*chan = NULL;
+
+	return 0;
+}
+
+static const struct bt_sco_chan_ops busy_chan_ops;
+static struct bt_sco_chan busy_chan = {
+	.ops = &busy_chan_ops,
+};
+
+static int sco_accept_busy_chan(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan)
+{
+	ARG_UNUSED(info);
+
+	*chan = &busy_chan;
+
+	return 0;
+}
+
 static void pairing_failed(struct bt_conn *conn, enum bt_security_err reason)
 {
 	ARG_UNUSED(conn);
@@ -592,6 +615,42 @@ static ZTEST_F(br_reject, test_esco_req_refused_by_server)
 
 	conn_request(BT_HCI_ESCO);
 	expect_cmd(BT_HCI_OP_REJECT_SYNC_CONN_REQ, &sent);
+}
+
+/* The SCO server accepts the request without providing a channel */
+static ZTEST_F(br_reject, test_esco_req_accepted_without_chan)
+{
+	static struct bt_sco_server server = {
+		.sec_level = BT_SECURITY_L1,
+		.accept = sco_accept_no_chan,
+	};
+	struct sent_cmd sent;
+
+	connect(fixture);
+	sco_server_register(fixture, &server);
+	conn_request(BT_HCI_ESCO);
+	expect_cmd(BT_HCI_OP_REJECT_SYNC_CONN_REQ, &sent);
+	zassert_equal(sent.reason, BT_HCI_ERR_UNSPECIFIED, "Rejected with 0x%02x", sent.reason);
+}
+
+/* The SCO server accepts the request with a channel that has a link already */
+static ZTEST_F(br_reject, test_esco_req_accepted_with_busy_chan)
+{
+	static struct bt_sco_server server = {
+		.sec_level = BT_SECURITY_L1,
+		.accept = sco_accept_busy_chan,
+	};
+	struct sent_cmd sent;
+
+	connect(fixture);
+	/* Any connection object stands for the link of the channel */
+	busy_chan.sco = fixture->conn;
+	sco_server_register(fixture, &server);
+	conn_request(BT_HCI_ESCO);
+	expect_cmd(BT_HCI_OP_REJECT_SYNC_CONN_REQ, &sent);
+	zassert_equal(sent.reason, BT_HCI_ERR_UNSPECIFIED, "Rejected with 0x%02x", sent.reason);
+	zassert_equal_ptr(busy_chan.sco, fixture->conn, "The link of the channel was replaced");
+	busy_chan.sco = NULL;
 }
 
 /* A responder gets the IO capabilities of the peer before the request for its
