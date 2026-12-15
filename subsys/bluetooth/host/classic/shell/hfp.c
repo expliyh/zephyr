@@ -20,6 +20,7 @@
 #include <zephyr/bluetooth/l2cap.h>
 #include <zephyr/bluetooth/classic/hfp_hf.h>
 #include <zephyr/bluetooth/classic/hfp_ag.h>
+#include <zephyr/bluetooth/classic/sco.h>
 
 #include <zephyr/shell/shell.h>
 
@@ -29,6 +30,8 @@
 #define HELP_NONE "[none]"
 
 extern struct bt_conn *default_conn;
+
+static int hfp_sco_server_register(void);
 
 #if defined(CONFIG_BT_HFP_HF)
 
@@ -84,25 +87,25 @@ static void hf_disconnected(struct bt_hfp_hf *hf)
 	bt_shell_print("HF disconnected");
 }
 
-static void hf_sco_connected(struct bt_hfp_hf *hf, struct bt_conn *sco_conn)
+static void hf_sco_chan_connected(struct bt_sco_chan *chan)
 {
 	struct bt_conn_info info;
 	uint16_t handle;
 
-	bt_shell_print("HF SCO connected %p", sco_conn);
+	bt_shell_print("HF SCO connected %p", chan->sco);
 
 	if (hf_sco_conn != NULL) {
 		bt_shell_warn("HF SCO conn %p exists", hf_sco_conn);
 		return;
 	}
 
-	hf_sco_conn = bt_conn_ref(sco_conn);
-	if (bt_hci_get_conn_handle(sco_conn, &handle) < 0) {
+	hf_sco_conn = bt_conn_ref(chan->sco);
+	if (bt_hci_get_conn_handle(chan->sco, &handle) < 0) {
 		bt_shell_warn("Failed to get SCO connection handle");
 		return;
 	}
 
-	if (bt_conn_get_info(sco_conn, &info) < 0) {
+	if (bt_conn_get_info(chan->sco, &info) < 0) {
 		bt_shell_warn("Failed to get SCO connection info");
 		return;
 	}
@@ -112,15 +115,60 @@ static void hf_sco_connected(struct bt_hfp_hf *hf, struct bt_conn *sco_conn)
 	bt_shell_print("  SCO link type %u", info.sco.link_type);
 }
 
-static void hf_sco_disconnected(struct bt_conn *sco_conn, uint8_t reason)
+static void hf_sco_chan_disconnected(struct bt_sco_chan *chan, uint8_t reason)
 {
-	bt_shell_print("HF SCO disconnected %p (reason %u)", sco_conn, reason);
+	bt_shell_print("HF SCO disconnected %p (reason %u)", chan->sco, reason);
 
-	if (hf_sco_conn == sco_conn) {
+	if (hf_sco_conn == chan->sco) {
 		bt_conn_drop(&hf_sco_conn);
-	} else {
-		bt_shell_warn("Unknown SCO disconnected (%p != %p)", hf_sco_conn, sco_conn);
 	}
+}
+
+static const struct bt_sco_chan_ops hf_sco_chan_ops = {
+	.connected = hf_sco_chan_connected,
+	.disconnected = hf_sco_chan_disconnected,
+};
+
+static struct bt_sco_chan hf_sco_chan = {
+	.ops = &hf_sco_chan_ops,
+};
+
+static int hf_sco_request(struct bt_hfp_hf *hf, uint8_t codec_id)
+{
+	struct bt_conn *acl;
+	uint16_t voice_setting;
+	int err;
+
+	bt_shell_print("HF SCO request (codec %u)", codec_id);
+
+	if (hf_sco_chan.sco != NULL) {
+		return -EBUSY;
+	}
+
+	err = bt_hfp_hf_voice_setting_get(hf, &voice_setting);
+	if (err != 0) {
+		return err;
+	}
+
+	hf_sco_chan.voice_setting = voice_setting;
+
+	acl = bt_hfp_hf_get_conn(hf);
+	if (acl == NULL) {
+		return -ENOTCONN;
+	}
+
+	err = bt_sco_chan_connect(acl, &hf_sco_chan, NULL);
+	bt_conn_unref(acl);
+	if (err != 0) {
+		bt_shell_error("Failed to connect HF SCO (err %d)", err);
+	}
+
+	return err;
+}
+
+static bool hf_is_audio_connected(struct bt_hfp_hf *hf)
+{
+	return hf_sco_chan.sco != NULL;
 }
 
 void hf_service(struct bt_hfp_hf *hf, uint32_t value)
@@ -314,8 +362,8 @@ void hf_query_call(struct bt_hfp_hf *hf, struct bt_hfp_hf_current_call *call)
 ZTESTABLE_STATIC struct bt_hfp_hf_cb hf_cb = {
 	.connected = hf_connected,
 	.disconnected = hf_disconnected,
-	.sco_connected = hf_sco_connected,
-	.sco_disconnected = hf_sco_disconnected,
+	.sco_request = hf_sco_request,
+	.is_audio_connected = hf_is_audio_connected,
 	.service = hf_service,
 	.outgoing = hf_outgoing,
 	.remote_ringing = hf_remote_ringing,
@@ -372,6 +420,12 @@ static int cmd_reg_enable(const struct shell *sh, size_t argc, char **argv)
 	err = bt_hfp_hf_register(&hf_cb);
 	if (err) {
 		shell_error(sh, "Callback register failed: %d", err);
+		return err;
+	}
+
+	err = hfp_sco_server_register();
+	if (err != 0) {
+		shell_error(sh, "SCO server register failed: %d", err);
 	}
 
 	return err;
@@ -409,7 +463,7 @@ static int cmd_sco_disconnect(const struct shell *sh, size_t argc, char **argv)
 {
 	int err;
 
-	err = bt_conn_disconnect(hf_sco_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+	err = bt_sco_chan_disconnect(&hf_sco_chan);
 	if (err) {
 		shell_error(sh, "Disconnect failed: %d", err);
 	}
@@ -1058,6 +1112,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(hf_cmds,
 struct bt_hfp_ag *hfp_ag;
 struct bt_hfp_ag *hfp_ag_ongoing;
 struct bt_conn *hfp_ag_sco_conn;
+static struct bt_conn *hfp_ag_conn;
 static struct bt_hfp_ag_call *hfp_ag_call[CONFIG_BT_HFP_AG_MAX_CALLS];
 
 static struct bt_hfp_ag_ongoing_call ag_ongoing_call_info[CONFIG_BT_HFP_AG_MAX_CALLS];
@@ -1109,34 +1164,36 @@ static void ag_connected(struct bt_conn *conn, struct bt_hfp_ag *ag)
 		bt_shell_warn("The conn %p is not aligned with ACL conn %p", conn, default_conn);
 	}
 	hfp_ag = ag;
+	hfp_ag_conn = conn;
 	bt_shell_print("AG connected");
 }
 
 static void ag_disconnected(struct bt_hfp_ag *ag)
 {
 	ag_remove_calls();
+	hfp_ag_conn = NULL;
 	bt_shell_print("AG disconnected");
 }
 
-static void ag_sco_connected(struct bt_hfp_ag *ag, struct bt_conn *sco_conn)
+static void ag_sco_chan_connected(struct bt_sco_chan *chan)
 {
 	struct bt_conn_info info;
 	uint16_t handle;
 
-	bt_shell_print("AG SCO connected %p", sco_conn);
+	bt_shell_print("AG SCO connected %p", chan->sco);
 
 	if (hfp_ag_sco_conn != NULL) {
 		bt_shell_warn("AG SCO conn %p exists", hfp_ag_sco_conn);
 		return;
 	}
 
-	hfp_ag_sco_conn = bt_conn_ref(sco_conn);
-	if (bt_hci_get_conn_handle(sco_conn, &handle) < 0) {
+	hfp_ag_sco_conn = bt_conn_ref(chan->sco);
+	if (bt_hci_get_conn_handle(chan->sco, &handle) < 0) {
 		bt_shell_warn("Failed to get SCO connection handle");
 		return;
 	}
 
-	if (bt_conn_get_info(sco_conn, &info) < 0) {
+	if (bt_conn_get_info(chan->sco, &info) < 0) {
 		bt_shell_warn("Failed to get SCO connection info");
 		return;
 	}
@@ -1146,15 +1203,77 @@ static void ag_sco_connected(struct bt_hfp_ag *ag, struct bt_conn *sco_conn)
 	bt_shell_print("  SCO link type %u", info.sco.link_type);
 }
 
-static void ag_sco_disconnected(struct bt_conn *sco_conn, uint8_t reason)
+static void ag_sco_chan_disconnected(struct bt_sco_chan *chan, uint8_t reason)
 {
-	bt_shell_print("AG SCO disconnected %p (reason %u)", sco_conn, reason);
+	bt_shell_print("AG SCO disconnected %p (reason %u)", chan->sco, reason);
 
-	if (hfp_ag_sco_conn == sco_conn) {
+	if (hfp_ag_sco_conn == chan->sco) {
 		bt_conn_drop(&hfp_ag_sco_conn);
-	} else {
-		bt_shell_warn("Unknown SCO disconnected (%p != %p)", hfp_ag_sco_conn, sco_conn);
 	}
+}
+
+static const struct bt_sco_chan_ops ag_sco_chan_ops = {
+	.connected = ag_sco_chan_connected,
+	.disconnected = ag_sco_chan_disconnected,
+};
+
+static struct bt_sco_chan ag_sco_chan = {
+	.ops = &ag_sco_chan_ops,
+};
+
+static int ag_sco_request(struct bt_hfp_ag *ag, uint8_t codec_id)
+{
+	struct bt_conn *acl;
+	uint16_t voice_setting;
+	int err;
+
+	bt_shell_print("AG SCO request (codec %u)", codec_id);
+
+	if (ag_sco_chan.sco != NULL) {
+		/* The link is already up or being set up */
+		return 0;
+	}
+
+	err = bt_hfp_ag_voice_setting_get(ag, &voice_setting);
+	if (err != 0) {
+		return err;
+	}
+
+	ag_sco_chan.voice_setting = voice_setting;
+
+	acl = bt_hfp_ag_get_conn(ag);
+	if (acl == NULL) {
+		return -ENOTCONN;
+	}
+
+	err = bt_sco_chan_connect(acl, &ag_sco_chan, NULL);
+	bt_conn_unref(acl);
+	if (err != 0) {
+		bt_shell_error("Failed to connect AG SCO (err %d)", err);
+	}
+
+	return err;
+}
+
+static void ag_sco_release(struct bt_hfp_ag *ag)
+{
+	int err;
+
+	bt_shell_print("AG SCO release");
+
+	if (ag_sco_chan.sco == NULL) {
+		return;
+	}
+
+	err = bt_sco_chan_disconnect(&ag_sco_chan);
+	if (err != 0) {
+		bt_shell_warn("Failed to disconnect AG SCO (err %d)", err);
+	}
+}
+
+static bool ag_is_audio_connected(struct bt_hfp_ag *ag)
+{
+	return ag_sco_chan.sco != NULL;
 }
 
 static int ag_get_indicator_value(struct bt_hfp_ag *ag, uint8_t *service, uint8_t *strength,
@@ -1400,8 +1519,9 @@ void ag_hf_indicator_value(struct bt_hfp_ag *ag, enum hfp_ag_hf_indicators indic
 ZTESTABLE_STATIC struct bt_hfp_ag_cb ag_cb = {
 	.connected = ag_connected,
 	.disconnected = ag_disconnected,
-	.sco_connected = ag_sco_connected,
-	.sco_disconnected = ag_sco_disconnected,
+	.sco_request = ag_sco_request,
+	.sco_release = ag_sco_release,
+	.is_audio_connected = ag_is_audio_connected,
 	.get_indicator_value = ag_get_indicator_value,
 	.get_ongoing_call = ag_get_ongoing_call,
 	.memory_dial = ag_memory_dial,
@@ -1448,6 +1568,12 @@ static int cmd_ag_reg_enable(const struct shell *sh, size_t argc, char **argv)
 	err = bt_hfp_ag_register(&ag_cb);
 	if (err) {
 		shell_error(sh, "Callback register failed: %d", err);
+		return err;
+	}
+
+	err = hfp_sco_server_register();
+	if (err != 0) {
+		shell_error(sh, "SCO server register failed: %d", err);
 	}
 
 	return err;
@@ -1485,7 +1611,7 @@ static int cmd_ag_sco_disconnect(const struct shell *sh, size_t argc, char **arg
 {
 	int err;
 
-	err = bt_conn_disconnect(hfp_ag_sco_conn, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
+	err = bt_sco_chan_disconnect(&ag_sco_chan);
 	if (err) {
 		shell_error(sh, "Disconnect failed: %d", err);
 	}
@@ -2170,6 +2296,76 @@ SHELL_STATIC_SUBCMD_SET_CREATE(ag_cmds,
 	SHELL_SUBCMD_SET_END
 );
 #endif /* CONFIG_BT_HFP_AG */
+
+static int hfp_sco_accept(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan,
+			  struct bt_sco_chan_param *param)
+{
+	int err = -ENOTCONN;
+	uint16_t voice_setting;
+
+	ARG_UNUSED(param);
+
+	/* A peer acting as both AG and HF on one ACL connection: the local HF takes the link,
+	 * since the remote AG is the side that normally sets up the SCO link. The local AG's
+	 * sco_request then gets -EBUSY.
+	 */
+#if defined(CONFIG_BT_HFP_HF)
+	if ((hfp_hf != NULL) && (hf_conn == info->acl)) {
+		if (hf_sco_chan.sco != NULL) {
+			err = -EBUSY;
+		} else {
+			err = bt_hfp_hf_voice_setting_get(hfp_hf, &voice_setting);
+		}
+
+		if (err == 0) {
+			hf_sco_chan.voice_setting = voice_setting;
+			*chan = &hf_sco_chan;
+			return 0;
+		}
+	}
+#endif /* CONFIG_BT_HFP_HF */
+
+#if defined(CONFIG_BT_HFP_AG)
+	if ((hfp_ag != NULL) && (hfp_ag_conn == info->acl)) {
+		if (ag_sco_chan.sco != NULL) {
+			err = -EBUSY;
+		} else {
+			err = bt_hfp_ag_voice_setting_get(hfp_ag, &voice_setting);
+		}
+
+		if (err == 0) {
+			ag_sco_chan.voice_setting = voice_setting;
+			*chan = &ag_sco_chan;
+			return 0;
+		}
+	}
+#endif /* CONFIG_BT_HFP_AG */
+
+	bt_shell_warn("SCO request on %p rejected (err %d)", info->acl, err);
+
+	return err;
+}
+
+static int hfp_sco_server_register(void)
+{
+	static struct bt_sco_server sco_server = {
+		.sec_level = BT_SECURITY_L0,
+		.accept = hfp_sco_accept,
+	};
+	static bool registered;
+	int err;
+
+	if (registered) {
+		return 0;
+	}
+
+	err = bt_sco_server_register(&sco_server);
+	if (err == 0) {
+		registered = true;
+	}
+
+	return err;
+}
 
 static int cmd_default(const struct shell *sh, size_t argc, char **argv)
 {

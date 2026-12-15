@@ -27,21 +27,6 @@ void bt_sco_disconnected(struct bt_conn *sco);
 
 uint8_t bt_esco_conn_req(struct bt_hci_evt_conn_request *evt);
 
-/** @brief Initiate an SCO connection to a remote device.
- *
- *  Returns the SCO connection to @p peer when one is being set up or is
- *  connected, otherwise sets one up with bt_sco_chan_connect().
- *
- *  The caller gets a new reference to the connection object which must be
- *  released with bt_conn_unref() once done using the object.
- *
- *  @param peer  Remote address.
- *  @param chan  sco chan object.
- *
- *  @return Valid connection object on success or NULL otherwise.
- */
-struct bt_conn *bt_conn_create_sco(const bt_addr_t *peer, struct bt_sco_chan *chan);
-
 #if defined(CONFIG_BT_CONN_LOG_LEVEL_DBG)
 void bt_sco_chan_set_state_debug(struct bt_sco_chan *chan,
 				 enum bt_sco_state state,

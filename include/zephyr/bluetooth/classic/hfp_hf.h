@@ -133,24 +133,50 @@ struct bt_hfp_hf_cb {
 	 *  @param hf HFP HF object.
 	 */
 	void (*disconnected)(struct bt_hfp_hf *hf);
-	/** HF SCO/eSCO connected Callback
+	/** SCO/eSCO request Callback
 	 *
-	 *  If this callback is provided it will be called whenever the
-	 *  SCO/eSCO connection completes.
+	 *  Called when the HF sets up the audio connection itself (codec
+	 *  negotiation not supported by both sides). The application sets up
+	 *  an SCO link on the ACL connection of @p hf (bt_hfp_hf_get_conn())
+	 *  with bt_sco_chan_connect(), using the voice setting from
+	 *  bt_hfp_hf_voice_setting_get(). It may do so from within the
+	 *  callback or later. The HF does not track the link; the
+	 *  application gets its state through the operations of its
+	 *  @ref bt_sco_chan.
+	 *
+	 *  If this callback is NULL, bt_hfp_hf_audio_connect() fails with
+	 *  -ENOTSUP in that case.
 	 *
 	 *  @param hf HFP HF object.
-	 *  @param sco_conn SCO/eSCO Connection object.
-	 */
-	void (*sco_connected)(struct bt_hfp_hf *hf, struct bt_conn *sco_conn);
-	/** HF SCO/eSCO disconnected Callback
+	 *  @param codec_id Active codec (BT_HFP_HF_CODEC_*).
 	 *
-	 *  If this callback is provided it will be called whenever the
-	 *  SCO/eSCO connection gets disconnected.
-	 *
-	 *  @param conn SCO/eSCO Connection object.
-	 *  @param reason BT_HCI_ERR_* reason for the disconnection.
+	 *  @return 0 if the application sets up the link, negative error
+	 *          otherwise; bt_hfp_hf_audio_connect() then returns that
+	 *          error.
 	 */
-	void (*sco_disconnected)(struct bt_conn *sco_conn, uint8_t reason);
+	int (*sco_request)(struct bt_hfp_hf *hf, uint8_t codec_id);
+	/** Audio connection query Callback
+	 *
+	 *  Called when the HF must know whether an audio connection exists.
+	 *  The callback is called synchronously and must not block.
+	 *
+	 *  - bt_hfp_hf_audio_connect() returns -ECONNREFUSED if this
+	 *    callback returns true.
+	 *  - bt_hfp_hf_turn_off_ecnr() returns -EBUSY if this callback
+	 *    returns true.
+	 *  - bt_hfp_hf_ready_to_accept_audio() returns -ENOTCONN if this
+	 *    callback returns false.
+	 *
+	 *  If this callback is NULL, the HF sends these commands without
+	 *  checking.
+	 *
+	 *  @param hf HFP HF object.
+	 *
+	 *  @return true if the application has an SCO/eSCO link on the ACL
+	 *          connection of @p hf (connecting or connected), false
+	 *          otherwise.
+	 */
+	bool (*is_audio_connected)(struct bt_hfp_hf *hf);
 	/** HF indicator Callback
 	 *
 	 *  This callback provides service indicator value to the application
@@ -766,13 +792,34 @@ int bt_hfp_hf_redial(struct bt_hfp_hf *hf);
 /** @brief Handsfree HF setup audio connection
  *
  *  Setup audio connection by sending AT+BCC if the Codec Negotiation is supported by both side.
- *  Or, initialize the SCO audio connection directly.
+ *  Or, request the SCO audio connection from the application directly through the
+ *  `sco_request` callback.
+ *
+ *  The HF does not track the audio connection. It returns -ECONNREFUSED if the
+ *  `is_audio_connected` callback reports an audio connection. Without that callback, the
+ *  application calls this function only when it has no audio connection on the ACL connection
+ *  of @p hf.
  *
  *  @param hf HFP HF object.
  *
  *  @return 0 in case of success or negative value in case of error.
  */
 int bt_hfp_hf_audio_connect(struct bt_hfp_hf *hf);
+
+/** @brief Get the voice setting of the audio connection
+ *
+ *  Get the HCI Voice_Setting for the active codec of @p hf. The
+ *  application sets it in @ref bt_sco_chan.voice_setting before
+ *  bt_sco_chan_connect() or in the accept callback of its SCO server.
+ *
+ *  @param hf HFP HF object.
+ *  @param voice_setting Pointer to receive the voice setting.
+ *
+ *  @retval 0 Success.
+ *  @retval -EINVAL @p hf or @p voice_setting is NULL, or the active codec is not supported.
+ *  @retval -ENOTCONN @p hf has no ACL connection.
+ */
+int bt_hfp_hf_voice_setting_get(struct bt_hfp_hf *hf, uint16_t *voice_setting);
 
 /** @brief Handsfree HF set selected codec id
  *
@@ -811,6 +858,11 @@ int bt_hfp_hf_set_codecs(struct bt_hfp_hf *hf, uint8_t codec_ids);
  *  Turn off the AG's EC and NR by sending `AT+NREC=0`.
  *  The result of the command is notified through the callback
  *  `ecnr_turn_off`.
+ *  The HF does not track the audio connection. It returns -EBUSY if the
+ *  `is_audio_connected` callback reports an audio connection. Without that
+ *  callback, the application calls this function only before the audio
+ *  connection is set up. If the AG rejects the command, the error is
+ *  reported through `ecnr_turn_off`.
  *  If @kconfig{CONFIG_BT_HFP_HF_ECNR} is not enabled, the error
  *  `-ENOTSUP` will be returned if the function called.
  *
@@ -956,6 +1008,11 @@ int bt_hfp_hf_voice_recognition(struct bt_hfp_hf *hf, bool activate);
  *  This value indicates that the HF is ready to accept audio when
  *  the Audio Connection is first established. The HF shall only send
  *  this value if the eSCO link has been established.
+ *  The HF does not track the audio connection. It returns -ENOTCONN if the
+ *  `is_audio_connected` callback reports no audio connection. The callback
+ *  also reports a link that is being set up, so the application calls this
+ *  function only after its SCO/eSCO link on the ACL connection of @p hf is
+ *  connected. An ERROR response from the AG is only logged.
  *  If @kconfig{CONFIG_BT_HFP_HF_ENH_VOICE_RECG} is not enabled, the error
  *  `-ENOTSUP` will be returned if the function called.
  *

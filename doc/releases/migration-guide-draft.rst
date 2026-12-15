@@ -1230,6 +1230,32 @@ Bluetooth Classic
   :c:func:`bt_l2cap_br_echo_rsp`. The stack answers a received ECHO request with an ECHO response
   without data, unless a registered ``req`` callback handles it.
 
+* HFP AG and HF no longer register an SCO server and no longer set up or disconnect SCO links.
+  Previously the first HFP role to register received every incoming SCO request, so the AG and the
+  HF could not run at the same time. An application using HFP audio now registers its own
+  :c:struct:`bt_sco_server` and sets up links with :c:func:`bt_sco_chan_connect`. For the AG it
+  implements ``sco_request`` and ``sco_release`` of :c:struct:`bt_hfp_ag_cb`. For the HF it
+  implements ``sco_request`` of :c:struct:`bt_hfp_hf_cb` if codec negotiation is not supported by
+  both sides. Without that, incoming SCO requests are rejected and audio connections initiated by
+  HFP fail with ``-ENOTSUP``. See :ref:`bt_hfp` and the handsfree samples.
+
+* The ``sco_connected`` and ``sco_disconnected`` callbacks of :c:struct:`bt_hfp_ag_cb` and
+  :c:struct:`bt_hfp_hf_cb` are removed, because HFP no longer tracks the SCO link. Use the
+  ``connected`` and ``disconnected`` operations of the application's :c:struct:`bt_sco_chan`
+  instead.
+
+* The HFP AG calls ``sco_request`` also when a link exists and ``sco_release`` also when none
+  exists, so the application returns 0 or ignores the call in these cases. The AG checks for an
+  existing link through the new ``is_audio_connected`` callback of :c:struct:`bt_hfp_ag_cb`.
+  Implement it to keep the ERROR reply to AT+BCC and the ``-ECONNREFUSED`` return of
+  :c:func:`bt_hfp_ag_audio_connect` while a link exists.
+
+* The HF checks for an existing link through the new ``is_audio_connected`` callback of
+  :c:struct:`bt_hfp_hf_cb`. Implement it to keep the ``-ECONNREFUSED`` return of
+  :c:func:`bt_hfp_hf_audio_connect`, the ``-EBUSY`` return of :c:func:`bt_hfp_hf_turn_off_ecnr` and
+  the ``-ENOTCONN`` return of :c:func:`bt_hfp_hf_ready_to_accept_audio`. Without it the HF sends
+  these commands without checking the link.
+
 Bluetooth HCI
 =============
 

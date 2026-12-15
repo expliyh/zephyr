@@ -39,8 +39,8 @@ Hands-Free Unit. If there are no incoming or outgoing calls within the duration 
 :kconfig:option:`CONFIG_BT_HFP_AG_START_CALL_DELAY_TIME`, the AG will start a simulation call. The
 direction of the call is determined by :kconfig:option:`CONFIG_BT_HFP_AG_CALL_OUTGOING`.
 
-Once a call is initiated, the AG will establish an SCO (Synchronous Connection-Oriented) link for
-audio transmission.
+Once a call is initiated, the AG requests an SCO (Synchronous Connection-Oriented) link for audio
+transmission and the application establishes it.
 
 When the SCO connection is established, the application will initialize the codec and pcm interface
 for voice streaming if the codec and pcm configurations are available.

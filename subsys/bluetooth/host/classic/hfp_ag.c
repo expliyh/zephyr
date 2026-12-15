@@ -24,7 +24,6 @@
 #include "l2cap_br_internal.h"
 #include "rfcomm_internal.h"
 #include "at.h"
-#include "sco_internal.h"
 #include "hfp_ag_internal.h"
 
 #define LOG_LEVEL CONFIG_BT_HFP_AG_LOG_LEVEL
@@ -770,9 +769,28 @@ static void bt_hfp_ag_set_call_state(struct bt_hfp_ag_call *call, bt_hfp_call_st
 	}
 }
 
+static void hfp_ag_sco_release(struct bt_hfp_ag *ag)
+{
+	/* The AG does not track the link, the application ignores the
+	 * release if it has no link.
+	 */
+	if ((bt_ag != NULL) && (bt_ag->sco_release != NULL)) {
+		bt_ag->sco_release(ag);
+	}
+}
+
+static bool hfp_ag_is_audio_connected(struct bt_hfp_ag *ag)
+{
+	/* Without the callback, handle the AG as having no audio connection. */
+	if ((bt_ag == NULL) || (bt_ag->is_audio_connected == NULL)) {
+		return false;
+	}
+
+	return bt_ag->is_audio_connected(ag);
+}
+
 static void hfp_ag_close_sco(struct bt_hfp_ag *ag)
 {
-	struct bt_conn *sco;
 	int call_count;
 
 	LOG_DBG("");
@@ -784,18 +802,9 @@ static void hfp_ag_close_sco(struct bt_hfp_ag *ag)
 		hfp_ag_unlock(ag);
 		return;
 	}
-
-	sco = atomic_ptr_set(&ag->sco_conn, NULL);
-	if (sco != NULL) {
-		bt_conn_unref(sco);
-		sco = ag->sco_chan.sco;
-	}
 	hfp_ag_unlock(ag);
 
-	if (sco != NULL) {
-		LOG_DBG("Disconnect sco %p", sco);
-		bt_conn_disconnect(sco, BT_HCI_ERR_REMOTE_USER_TERM_CONN);
-	}
+	hfp_ag_sco_release(ag);
 }
 
 static void ag_reject_call(struct bt_hfp_ag_call *call)
@@ -1451,39 +1460,19 @@ static void bt_hfp_ag_call_ringing_cb(struct bt_hfp_ag_call *call, bool in_bond)
 	}
 }
 
-static void hfp_ag_sco_connected(struct bt_sco_chan *chan)
-{
-	struct bt_hfp_ag *ag = CONTAINER_OF(chan, struct bt_hfp_ag, sco_chan);
-
-	if (atomic_ptr_cas(&ag->sco_conn, NULL, chan->sco)) {
-		bt_conn_ref(chan->sco);
-	}
-
-	if ((bt_ag) && bt_ag->sco_connected) {
-		bt_ag->sco_connected(ag, chan->sco);
-	}
-}
-
-static void hfp_ag_sco_disconnected(struct bt_sco_chan *chan, uint8_t reason)
-{
-	struct bt_hfp_ag *ag = CONTAINER_OF(chan, struct bt_hfp_ag, sco_chan);
-	struct bt_conn *sco;
-
-	if ((bt_ag != NULL) && bt_ag->sco_disconnected) {
-		bt_ag->sco_disconnected(chan->sco, reason);
-	}
-
-	sco = atomic_ptr_set(&ag->sco_conn, NULL);
-	if (sco != NULL) {
-		bt_conn_unref(sco);
-	}
-}
-
-static int hfp_ag_set_voice_setting(struct bt_hfp_ag *ag)
+static int hfp_ag_get_voice_setting(struct bt_hfp_ag *ag, uint16_t *voice_setting)
 {
 	uint16_t air_coding_fmt;
+	uint8_t codec_id = ag->selected_codec_id;
 
-	switch (ag->selected_codec_id) {
+	/* No codec is selected between AT+BAC and the next codec connection.
+	 * Use CVSD, which every HF supports.
+	 */
+	if (codec_id == 0U) {
+		codec_id = BT_HFP_AG_CODEC_CVSD;
+	}
+
+	switch (codec_id) {
 	case BT_HFP_AG_CODEC_CVSD:
 		air_coding_fmt = BT_HCI_VOICE_SETTING_AIR_CODING_FMT_CVSD;
 		break;
@@ -1494,11 +1483,11 @@ static int hfp_ag_set_voice_setting(struct bt_hfp_ag *ag)
 		break;
 #endif /* CONFIG_BT_HFP_AG_CODEC_NEG */
 	default:
-		LOG_ERR("Unsupported codec ID %u", ag->selected_codec_id);
+		LOG_ERR("Unsupported codec ID %u", codec_id);
 		return -EINVAL;
 	}
 
-	ag->sco_chan.voice_setting = BT_HCI_VOICE_SETTINGS(
+	*voice_setting = BT_HCI_VOICE_SETTINGS(
 		air_coding_fmt, BT_HCI_VOICE_SETTING_PCM_BIT_POS_DEFAULT,
 		BT_HCI_VOICE_SETTING_SAMPLE_SIZE_16_BITS,
 		BT_HCI_VOICE_SETTING_DATA_FMT_2_COMPLEMENT, BT_HCI_VOICE_SETTING_CODING_FMT_LINEAR);
@@ -1506,90 +1495,60 @@ static int hfp_ag_set_voice_setting(struct bt_hfp_ag *ag)
 	return 0;
 }
 
-static struct bt_conn *bt_hfp_ag_create_sco(struct bt_hfp_ag *ag)
+static int hfp_ag_sco_request(struct bt_hfp_ag *ag)
 {
-	static const struct bt_sco_chan_ops ops = {
-		.connected = hfp_ag_sco_connected,
-		.disconnected = hfp_ag_sco_disconnected,
-	};
-	struct bt_conn *sco;
+	uint16_t voice_setting;
 	int err;
-	bool updated;
 
 	LOG_DBG("");
 
-	sco = atomic_ptr_get(&ag->sco_conn);
-	if (sco != NULL) {
-		return sco;
-	}
-
-	ag->sco_chan.ops = &ops;
-
-	err = hfp_ag_set_voice_setting(ag);
+	err = hfp_ag_get_voice_setting(ag, &voice_setting);
 	if (err < 0) {
-		LOG_ERR("Fail to set voice setting :(%d)", err);
-		return NULL;
+		LOG_ERR("Fail to get voice setting :(%d)", err);
+		return err;
 	}
 
-	/* create SCO connection*/
-	sco = bt_conn_create_sco(&ag->acl_conn->br.dst, &ag->sco_chan);
-	updated = atomic_ptr_cas(&ag->sco_conn, NULL, sco);
-	if (!updated) {
-		LOG_WRN("SCO is not NULL (%p), target (%p)", atomic_ptr_get(&ag->sco_conn), sco);
-		__ASSERT(atomic_ptr_get(&ag->sco_conn) == sco,
-				"Concurrent SCO connection creation detected");
-		/* The `ag->sco_conn` has been updated in callback `hfp_ag_sco_connected()`.
-		 * The reference count has been increased in callback `hfp_ag_sco_connected()`.
-		 * The reference count should be decreased in this case.
-		 */
-		if (sco != NULL) {
-			LOG_DBG("Unreference SCO connection %p", sco);
-			bt_conn_unref(sco);
-		}
+	if ((bt_ag == NULL) || (bt_ag->sco_request == NULL)) {
+		LOG_ERR("No SCO request callback");
+		return -ENOTSUP;
 	}
 
-	if (sco != NULL) {
-		LOG_DBG("Created sco %p", sco);
-		if (ag->sco_chan.sco == NULL) {
-			/* SCO connection exists */
-			LOG_WRN("SCO conn has been created outside");
-		}
-	}
-
-	return sco;
+	return bt_ag->sco_request(ag, ag->selected_codec_id);
 }
 
 static int hfp_ag_open_sco(struct bt_hfp_ag *ag, struct bt_hfp_ag_call *call)
 {
-	bool create_sco;
+	bool connected;
+	int err;
 
-	if (atomic_test_bit(ag->flags, BT_HFP_AG_CREATING_SCO)) {
+	if (atomic_test_and_set_bit(ag->flags, BT_HFP_AG_CREATING_SCO)) {
 		LOG_WRN("SCO connection is creating!");
 		return 0;
 	}
 
-	hfp_ag_lock(ag);
-	create_sco = atomic_ptr_get(&ag->sco_conn) == NULL ? true : false;
-	if (create_sco) {
-		atomic_set_bit(ag->flags, BT_HFP_AG_CREATING_SCO);
-	}
-	hfp_ag_unlock(ag);
+	/* An existing link keeps its BT_HFP_AG_AUDIO_CONN state. */
+	connected = hfp_ag_is_audio_connected(ag);
 
-	if (create_sco) {
-		struct bt_conn *sco_conn = bt_hfp_ag_create_sco(ag);
+	/* The AG does not track the link, the application returns 0 if it
+	 * already has one.
+	 */
+	err = hfp_ag_sco_request(ag);
 
-		atomic_clear_bit(ag->flags, BT_HFP_AG_CREATING_SCO);
+	atomic_clear_bit(ag->flags, BT_HFP_AG_CREATING_SCO);
+	if (!connected) {
 		atomic_clear_bit(ag->flags, BT_HFP_AG_AUDIO_CONN);
-
-		if (sco_conn == NULL) {
-			LOG_ERR("Fail to create sco connection!");
-			return -ENOTCONN;
-		}
-
-		atomic_set_bit_to(ag->flags, BT_HFP_AG_AUDIO_CONN, call == NULL);
-
-		LOG_DBG("SCO connection created (%p)", sco_conn);
 	}
+
+	if (err != 0) {
+		LOG_ERR("SCO request failed: %d", err);
+		return err;
+	}
+
+	if (!connected) {
+		atomic_set_bit_to(ag->flags, BT_HFP_AG_AUDIO_CONN, call == NULL);
+	}
+
+	LOG_DBG("SCO connection requested");
 
 	if (call == NULL) {
 		return 0;
@@ -2745,11 +2704,12 @@ static int bt_hfp_ag_bcc_handler(struct bt_hfp_ag *ag, struct net_buf *buf)
 		return -ENOTSUP;
 	}
 
-	if (atomic_ptr_get(&ag->sco_conn) != NULL) {
-		hfp_ag_unlock(ag);
+	hfp_ag_unlock(ag);
+
+	if (hfp_ag_is_audio_connected(ag)) {
+		LOG_WRN("Audio connection has been connected");
 		return -ECONNREFUSED;
 	}
-	hfp_ag_unlock(ag);
 
 	if (bt_ag && bt_ag->audio_connect_req) {
 		bt_ag->audio_connect_req(ag);
@@ -3690,6 +3650,11 @@ static void hfp_ag_disconnected(struct bt_rfcomm_dlc *dlc)
 		tx = ag_get_tx(ag, &ag->tx_submit_pending);
 	}
 
+	/* Let the application disconnect its link before the disconnected
+	 * callback, while the AG object is still valid for it.
+	 */
+	hfp_ag_sco_release(ag);
+
 	bt_hfp_ag_set_state(ag, BT_HFP_DISCONNECTED);
 
 	for (size_t index = 0; index < ARRAY_SIZE(ag->calls); index++) {
@@ -3701,8 +3666,6 @@ static void hfp_ag_disconnected(struct bt_rfcomm_dlc *dlc)
 
 		release_call(call);
 	}
-
-	hfp_ag_close_sco(ag);
 
 	ag->acl_conn = NULL;
 
@@ -4341,64 +4304,6 @@ static int hfp_ag_accept(struct bt_conn *conn, struct bt_rfcomm_server *server,
 	return 0;
 }
 
-static int bt_hfp_ag_sco_accept(const struct bt_sco_accept_info *info,
-		struct bt_sco_chan **chan, struct bt_sco_chan_param *param)
-{
-	static const struct bt_sco_chan_ops ops = {
-		.connected = hfp_ag_sco_connected,
-		.disconnected = hfp_ag_sco_disconnected,
-	};
-	size_t index;
-	struct bt_hfp_ag *ag;
-
-	ARG_UNUSED(param);
-
-	LOG_DBG("conn %p", info->acl);
-
-	index = (size_t)bt_conn_index(info->acl);
-	__ASSERT(index < ARRAY_SIZE(bt_hfp_ag_pool), "Conn index is out of bounds");
-
-	ag = &bt_hfp_ag_pool[index];
-	if (ag->acl_conn != info->acl) {
-		LOG_ERR("ACL %p of AG is unaligned with SCO's %p", ag->acl_conn, info->acl);
-		return -EINVAL;
-	}
-
-	if (ag->sco_chan.sco) {
-		return -ECONNREFUSED;
-	}
-
-	ag->sco_chan.ops = &ops;
-
-	*chan = &ag->sco_chan;
-
-	return 0;
-}
-
-static void ag_sco_connected(struct bt_conn *conn, uint8_t err)
-{
-	ARG_UNUSED(conn);
-	ARG_UNUSED(err);
-}
-
-static void ag_sco_disconnected(struct bt_conn *conn, uint8_t reason)
-{
-	ARG_UNUSED(reason);
-
-	__ASSERT(conn != NULL, "Invalid SCO conn");
-
-	ARRAY_FOR_EACH(bt_hfp_ag_pool, i) {
-		if (atomic_ptr_cas(&bt_hfp_ag_pool[i].sco_conn, conn, NULL)) {
-			bt_conn_unref(conn);
-		}
-	}
-}
-
-static struct bt_sco_conn_cb ag_sco_conn_cb = {
-	.connected = ag_sco_connected,
-	.disconnected = ag_sco_disconnected
-};
-
 static void hfp_ag_init(void)
 {
 	static struct bt_rfcomm_server chan = {
@@ -4408,16 +4313,7 @@ static void hfp_ag_init(void)
 
 	bt_rfcomm_server_register(&chan);
 
-	static struct bt_sco_server sco_server = {
-		.sec_level = BT_SECURITY_L0,
-		.accept = bt_hfp_ag_sco_accept,
-	};
-
-	bt_sco_server_register(&sco_server);
-
 	bt_sdp_register_service(&hfp_ag_rec);
-
-	bt_sco_conn_cb_register(&ag_sco_conn_cb);
 
 	k_fifo_init(&ag_tx_free);
 	k_fifo_init(&ag_tx_notify);
@@ -5214,12 +5110,12 @@ int bt_hfp_ag_audio_connect(struct bt_hfp_ag *ag, uint8_t id)
 		}
 	}
 
-	if (atomic_ptr_get(&ag->sco_conn) != NULL) {
+	hfp_ag_unlock(ag);
+
+	if (hfp_ag_is_audio_connected(ag)) {
 		LOG_ERR("Audio connection has been connected");
-		hfp_ag_unlock(ag);
 		return -ECONNREFUSED;
 	}
-	hfp_ag_unlock(ag);
 
 	if (atomic_test_bit(ag->flags, BT_HFP_AG_CODEC_CONN)) {
 		return -EBUSY;
@@ -5235,6 +5131,22 @@ int bt_hfp_ag_audio_connect(struct bt_hfp_ag *ag, uint8_t id)
 	err = bt_hfp_ag_create_audio_connection(ag, NULL);
 
 	return err;
+}
+
+int bt_hfp_ag_voice_setting_get(struct bt_hfp_ag *ag, uint16_t *voice_setting)
+{
+	LOG_DBG("");
+
+	if ((ag == NULL) || (voice_setting == NULL)) {
+		return -EINVAL;
+	}
+
+	/* No AG lock: this is called from the sco_request callback. */
+	if (ag->acl_conn == NULL) {
+		return -ENOTCONN;
+	}
+
+	return hfp_ag_get_voice_setting(ag, voice_setting);
 }
 
 int bt_hfp_ag_vgm(struct bt_hfp_ag *ag, uint8_t vgm)
