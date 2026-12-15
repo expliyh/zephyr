@@ -4676,6 +4676,15 @@ int bt_hfp_hf_disconnect(struct bt_hfp_hf *hf)
 	return bt_rfcomm_dlc_disconnect(&hf->rfcomm_dlc);
 }
 
+struct bt_conn *bt_hfp_hf_get_conn(struct bt_hfp_hf *hf)
+{
+	if ((hf == NULL) || (hf->acl == NULL)) {
+		return NULL;
+	}
+
+	return bt_conn_ref(hf->acl);
+}
+
 int bt_hfp_hf_query_list_of_current_calls(struct bt_hfp_hf *hf)
 {
 	int err;
