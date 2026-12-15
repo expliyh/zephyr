@@ -474,16 +474,18 @@ static void sco_server_register(struct br_reject_fixture *fixture, struct bt_sco
 	fixture->sco_server = server;
 }
 
-static int sco_accept_refused(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan)
+static int sco_accept_refused(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan,
+			      struct bt_sco_chan_param *param)
 {
-	ARGS_UNUSED(info, chan);
+	ARGS_UNUSED(info, chan, param);
 
 	return -ENOMEM;
 }
 
-static int sco_accept_no_chan(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan)
+static int sco_accept_no_chan(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan,
+			      struct bt_sco_chan_param *param)
 {
-	ARG_UNUSED(info);
+	ARGS_UNUSED(info, param);
 
 	*chan = NULL;
 
@@ -495,9 +497,10 @@ static struct bt_sco_chan busy_chan = {
 	.ops = &busy_chan_ops,
 };
 
-static int sco_accept_busy_chan(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan)
+static int sco_accept_busy_chan(const struct bt_sco_accept_info *info, struct bt_sco_chan **chan,
+				struct bt_sco_chan_param *param)
 {
-	ARG_UNUSED(info);
+	ARGS_UNUSED(info, param);
 
 	*chan = &busy_chan;
 

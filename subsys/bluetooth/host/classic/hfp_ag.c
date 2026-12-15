@@ -4333,7 +4333,7 @@ static int hfp_ag_accept(struct bt_conn *conn, struct bt_rfcomm_server *server,
 }
 
 static int bt_hfp_ag_sco_accept(const struct bt_sco_accept_info *info,
-		struct bt_sco_chan **chan)
+		struct bt_sco_chan **chan, struct bt_sco_chan_param *param)
 {
 	static const struct bt_sco_chan_ops ops = {
 		.connected = hfp_ag_sco_connected,
@@ -4341,6 +4341,8 @@ static int bt_hfp_ag_sco_accept(const struct bt_sco_accept_info *info,
 	};
 	size_t index;
 	struct bt_hfp_ag *ag;
+
+	ARG_UNUSED(param);
 
 	LOG_DBG("conn %p", info->acl);
 
