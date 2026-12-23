@@ -166,6 +166,8 @@ enum {
 	BT_HFP_HF_FLAG_DLC_CONNECTED, /* HFP HF DLC is connected */
 	BT_HFP_HF_FLAG_FEAT_UPDATED,  /* Remote feature has been updated */
 	BT_HFP_HF_FLAG_RELEASING,     /* Release object when SDP discovery completes */
+	BT_HFP_HF_FLAG_VGM_SET,       /* Microphone gain has been set */
+	BT_HFP_HF_FLAG_VGS_SET,       /* Speaker gain has been set */
 	/* Total number of flags - must be at the end of the enum */
 	BT_HFP_HF_NUM_FLAGS,
 };

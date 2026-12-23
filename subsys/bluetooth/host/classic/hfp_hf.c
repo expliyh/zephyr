@@ -2064,18 +2064,19 @@ static struct at_cmd_init
 	at_send_t send;
 	at_finish_cb_t finish;
 	bool disconnect; /* Disconnect if command failed. */
+	int flag;        /* Flag required before sending, or -1 if always sent. */
 } cmd_init_list[] = {
 #if defined(CONFIG_BT_HFP_HF_VOLUME)
-	{send_at_vgm, at_vgm_finish, false},
-	{send_at_vgs, at_vgs_finish, false},
+	{send_at_vgm, at_vgm_finish, false, BT_HFP_HF_FLAG_VGM_SET},
+	{send_at_vgs, at_vgs_finish, false, BT_HFP_HF_FLAG_VGS_SET},
 #endif /* CONFIG_BT_HFP_HF_VOLUME */
-	{send_at_cmee, at_cmee_finish, false},
-	{send_at_cops, at_cops_finish, false},
+	{send_at_cmee, at_cmee_finish, false, -1},
+	{send_at_cops, at_cops_finish, false, -1},
 #if defined(CONFIG_BT_HFP_HF_CLI)
-	{send_at_clip, at_clip_finish, false},
+	{send_at_clip, at_clip_finish, false, -1},
 #endif /* CONFIG_BT_HFP_HF_CLI */
 #if defined(CONFIG_BT_HFP_HF_3WAY_CALL)
-	{send_at_ccwa, at_ccwa_finish, false},
+	{send_at_ccwa, at_ccwa_finish, false, -1},
 #endif /* CONFIG_BT_HFP_HF_3WAY_CALL */
 };
 
@@ -2114,6 +2115,14 @@ static int at_cmd_init_start(struct bt_hfp_hf *hf)
 
 	while (ARRAY_SIZE(cmd_init_list) > hf->cmd_init_seq) {
 		LOG_DBG("Fetch AT command (%d)", hf->cmd_init_seq);
+		if ((cmd_init_list[hf->cmd_init_seq].flag >= 0) &&
+		    !atomic_test_bit(hf->flags, cmd_init_list[hf->cmd_init_seq].flag)) {
+			LOG_DBG("Skip AT command (%d), flag %d is not set",
+				hf->cmd_init_seq, cmd_init_list[hf->cmd_init_seq].flag);
+			hf->cmd_init_seq++;
+			continue;
+		}
+
 		send = cmd_init_list[hf->cmd_init_seq].send;
 		if (send) {
 			LOG_DBG("Send AT command");
@@ -2476,6 +2485,7 @@ int bt_hfp_hf_vgm(struct bt_hfp_hf *hf, uint8_t gain)
 	}
 
 	hf->vgm = gain;
+	atomic_set_bit(hf->flags, BT_HFP_HF_FLAG_VGM_SET);
 
 	if (!atomic_test_bit(hf->flags, BT_HFP_HF_FLAG_CONNECTED)) {
 		return 0;
@@ -2523,6 +2533,7 @@ int bt_hfp_hf_vgs(struct bt_hfp_hf *hf, uint8_t gain)
 	}
 
 	hf->vgs = gain;
+	atomic_set_bit(hf->flags, BT_HFP_HF_FLAG_VGS_SET);
 
 	if (!atomic_test_bit(hf->flags, BT_HFP_HF_FLAG_CONNECTED)) {
 		return 0;

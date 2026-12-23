@@ -600,7 +600,8 @@ int bt_hfp_hf_cli(struct bt_hfp_hf *hf, bool enable);
  *  For "Volume Level Synchronization", the HF application could call
  *  the function to set VGM gain value in HF connection callback
  *  function. Then after the HF connection callback returned, VGM gain
- *  will be sent to HFP AG.
+ *  will be sent to HFP AG. If the function is not called before the SLC
+ *  is established, no AT+VGM command is sent automatically.
  *
  *  @param hf HFP HF object.
  *  @param gain Gain of microphone.
@@ -623,7 +624,8 @@ int bt_hfp_hf_vgm(struct bt_hfp_hf *hf, uint8_t gain);
  *  For "Volume Level Synchronization", the HF application could call
  *  the function to set VGS gain value in HF connection callback
  *  function. Then after the HF connection callback returned, VGS gain
- *  will be sent to HFP AG.
+ *  will be sent to HFP AG. If the function is not called before the SLC
+ *  is established, no AT+VGS command is sent automatically.
  *
  *  @param hf HFP HF object.
  *  @param gain Gain of speaker.
